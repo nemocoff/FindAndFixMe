@@ -77,6 +77,17 @@ def inject_mutation(node_id, pattern_id, wait=False):
         return wait_for_task(res_json["task_id"], timeout=180)
     return res_json
 
+def inject_all_mutations(program_id, node_ids=None, wait=False):
+    payload = {"program_id": program_id}
+    if node_ids is not None:
+        payload["node_ids"] = node_ids
+    res_json = _make_request("POST", f"{API_BASE_URL}/mutations/inject-all", json=payload)
+    # 20 patterns x up to 3 nodes: allow generous timeout (20 x 180s worst-case
+    # is too long to block on; poll up to 1800s when wait=True).
+    if wait and res_json.get("task_id"):
+        return wait_for_task(res_json["task_id"], timeout=1800, interval=5)
+    return res_json
+
 def solve_smt(node_id):
     payload = {"node_id": node_id}
     return _make_request("POST", f"{API_BASE_URL}/smt/solve", json=payload)
@@ -85,6 +96,14 @@ def validate_mutant(mutant_id, api_key=None, wait=False):
     res_json = _make_request("POST", f"{API_BASE_URL}/mutations/{mutant_id}/validate", api_key=api_key)
     if wait and res_json.get("task_id"):
         return wait_for_task(res_json["task_id"], timeout=120)
+    return res_json
+
+def blind_evaluate_mutant(mutant_id, fuzz_seconds=60, seed_count=100, seed_mode="random", wait=False):
+    payload = {"fuzz_seconds": fuzz_seconds, "seed_count": seed_count, "seed_mode": seed_mode}
+    # 수락 POST도 넉넉히: 서버 이벤트루프가 다른 동기 작업에 묶여 있으면 accept 응답이 늦어질 수 있음
+    res_json = _make_request("POST", f"{API_BASE_URL}/mutations/{mutant_id}/blind-evaluate", json=payload, timeout=(10, 300))
+    if wait and res_json.get("task_id"):
+        return wait_for_task(res_json["task_id"], timeout=fuzz_seconds + 240)
     return res_json
 
 def gemini_evaluate_mutant(mutant_id, api_key=None):
