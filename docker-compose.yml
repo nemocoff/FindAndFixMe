@@ -5,7 +5,7 @@ services:
     working_dir: /app
     volumes:
       - .:/app
-      - afl_outputs:/app/afl_output
+      - ./afl_output:/app/afl_output
       - /var/run/docker.sock:/var/run/docker.sock  # DooD: Host Docker socket sharing
     ports:
       - "8000:8000"
@@ -35,10 +35,7 @@ services:
     privileged: true                   # AFL++ 커널 자원 접근 필요
     volumes:
       - ./temp_targets:/sandbox/targets:ro
-      - afl_outputs:/sandbox/outputs
+      - ./afl_output:/sandbox/outputs
       - ./core/build:/sandbox/binaries:ro
     stdin_open: true
     tty: true
-
-volumes:
-  afl_outputs:
