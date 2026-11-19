@@ -18,7 +18,6 @@
 #include "clang/ASTMatchers/ASTMatchFinder.h"
 #include "clang/ASTMatchers/ASTMatchers.h"
 #include "llvm/Support/raw_ostream.h"
-#include "z3++.h"
 
 using namespace clang;
 using namespace clang::tooling;
@@ -29,7 +28,7 @@ static llvm::cl::OptionCategory FindAndFixMeCategory("FindAndFixMe Options");
 // [T10] 주입할 패턴 ID (CLI --pattern-id 옵션으로 지정)
 static llvm::cl::opt<int> PatternId(
     "pattern-id",
-    llvm::cl::desc("결함 주입 패턴 ID (1=CWE-190, 2=CWE-193, 3=CWE-390, 4=CWE-401, 5=CWE-476, 6=CWE-682)"),
+    llvm::cl::desc("결함 주입 패턴 ID (0=all, 1~20)"),
     llvm::cl::init(0),  // 0 = 모든 패턴 적용
     llvm::cl::cat(FindAndFixMeCategory)
 );
@@ -68,6 +67,12 @@ static const std::map<int, std::string> PATTERN_REGISTRY = {
     {12, "CWE-131 Missing sizeof in memcpy"},
     {13, "CWE-134 Uncontrolled Format String"},
     {14, "CWE-415 Double Free (Copy-Paste Error)"},
+    {15, "CWE-484 Omitted Break Statement in Switch"},
+    {16, "CWE-676 Use of Potentially Dangerous Function (strncpy -> strcpy)"},
+    {17, "CWE-482 Comparing instead of Assigning"},
+    {18, "CWE-481 Assigning instead of Comparing (in Condition)"},
+    {19, "CWE-772 Missing Release of Resource (File Descriptor Leak)"},
+    {20, "CWE-170 Improper Null Termination"},
 };
 
 // JSON 이스케이프 헬퍼
@@ -128,15 +133,18 @@ public:
             if (const BinaryOperator* BinOp =
                     Result.Nodes.getNodeAs<clang::BinaryOperator>("cwe190")) {
                 
-                // 연산자가 곱셈(BO_Mul)인지 확인
-                if (BinOp->getOpcode() == BO_Mul) {
+                // 연산자가 곱셈(BO_Mul) 또는 복합곱셈대입(BO_MulAssign)인지 확인
+                if (BinOp->getOpcode() == BO_Mul || BinOp->getOpcode() == BO_MulAssign) {
                     std::string lhs = getExprString(BinOp->getLHS());
                     std::string rhs = getExprString(BinOp->getRHS());
-                    
+
                     if (!lhs.empty() && !rhs.empty()) {
                         // 기존의 "A * B" 연산 전체를 "(short)(A * B)" 형태로 강제 캐스팅
                         // 메모리 할당 크기 등을 계산할 때 값이 잘려나가 음수가 되거나 작아지게 만듦
-                        std::string mutatedExpr = "(short)(" + lhs + " * " + rhs + ")";
+                        // "*=" 복합대입은 저장 의미 보존을 위해 "x = (short)(x * y)" 형태로 전개
+                        std::string mutatedExpr = (BinOp->getOpcode() == BO_MulAssign)
+                            ? (lhs + " = (short)(" + lhs + " * " + rhs + ")")
+                            : ("(short)(" + lhs + " * " + rhs + ")");
                         
                         Rewrite.ReplaceText(
                             BinOp->getSourceRange(),
@@ -154,7 +162,8 @@ public:
         if (targetPatternId == 0 || targetPatternId == 2) {
             if (const BinaryOperator* BinOp =
                     Result.Nodes.getNodeAs<clang::BinaryOperator>("cwe193")) {
-                if (BinOp->getOpcode() == BO_LT || BinOp->getOpcode() == BO_LE) {
+                if (BinOp->getOpcode() == BO_LT || BinOp->getOpcode() == BO_LE ||
+                    BinOp->getOpcode() == BO_NE) {
                     if (const Expr* RHS = BinOp->getRHS()) {
                         std::string rhs = getExprString(RHS);
                         if (!rhs.empty()) {
@@ -200,6 +209,13 @@ public:
                 }
                 mutations_log.push_back({5, "CWE-476 NULL Pointer Dereference (Inverted Logic)", "injected"});
             }
+            // 'if (!ptr)' (포인터-typed 피연산자의 논리부정) → '!' 제거로 반전
+            if (const UnaryOperator* NotOp = Result.Nodes.getNodeAs<UnaryOperator>("cwe476_not")) {
+                Rewrite.ReplaceText(SourceRange(NotOp->getOperatorLoc(),
+                                                NotOp->getOperatorLoc()),
+                                    "");
+                mutations_log.push_back({5, "CWE-476 NULL Pointer Dereference (Inverted Logic)", "injected"});
+            }
         }
 
         // ── CWE-682: 논리/비트 연산자 혼동 (크래시 없는 시맨틱 오류만) ──────────────
@@ -230,6 +246,17 @@ public:
                 Rewrite.ReplaceText(NullAssign->getSourceRange(), "/* Forgot to nullify pointer */");
                 mutations_log.push_back({7, "CWE-416 Use After Free (Missing Null Assignment)", "injected"});
             }
+            if (const VarDecl* NullInit = Result.Nodes.getNodeAs<VarDecl>("cwe416_null_assign")) {
+                std::string varName = NullInit->getNameAsString();
+                if (corrupted_pointers.find(varName) != corrupted_pointers.end()) {
+                    return; // 이미 오염된 포인터면 주입 생략
+                }
+                if (const Expr* Init = NullInit->getInit()) {
+                    Rewrite.ReplaceText(Init->getSourceRange(),
+                        "/* Forgot to nullify pointer */ (decltype(" + varName + "))0xDEADBEEF");
+                    mutations_log.push_back({7, "CWE-416 Use After Free (Missing Null Assignment)", "injected"});
+                }
+            }
         }
 
         // ── [수정] CWE-125/787: OOB (할당 크기 축소) 주입 ───────────────────
@@ -240,6 +267,17 @@ public:
                     if (!sizeStr.empty()) {
                         std::string mutatedSize = "(" + sizeStr + ") - 1";
                         Rewrite.ReplaceText(ArraySizeExpr->getSourceRange(), mutatedSize);
+                        mutations_log.push_back({8, "CWE-125/787 OOB (Buffer Under-allocation)", "injected"});
+                    }
+                }
+            }
+            // malloc(size) → malloc((size) - 1): new[] 와 동일한 축소 결함
+            if (const CallExpr* MallocCall = Result.Nodes.getNodeAs<CallExpr>("cwe_oob_malloc")) {
+                if (MallocCall->getNumArgs() >= 1) {
+                    std::string sizeStr = getExprString(MallocCall->getArg(0));
+                    if (!sizeStr.empty()) {
+                        std::string mutatedSize = "(" + sizeStr + ") - 1";
+                        Rewrite.ReplaceText(MallocCall->getArg(0)->getSourceRange(), mutatedSize);
                         mutations_log.push_back({8, "CWE-125/787 OOB (Buffer Under-allocation)", "injected"});
                     }
                 }
@@ -303,13 +341,27 @@ public:
         // ── [검증 완료] CWE-134: 통제되지 않은 포맷 스트링 주입 ──────────
         if (targetPatternId == 0 || targetPatternId == 13) {
             if (const CallExpr* Call = Result.Nodes.getNodeAs<CallExpr>("cwe134_call")) {
-                std::string callStr = getExprString(Call);
-                size_t pos = callStr.find("\"%s\", ");
-                if (pos != std::string::npos) {
-                    callStr.replace(pos, 6, ""); 
-                    Rewrite.ReplaceText(Call->getSourceRange(), callStr);
-                    mutations_log.push_back({13, "CWE-134 Uncontrolled Format String", "injected"});
-                }
+                const FunctionDecl* FD = Call->getDirectCallee();
+                if (!FD)
+                    return;
+                std::string fname = FD->getNameAsString();
+                unsigned fmtIdx = 0;
+                if (fname == "fprintf" || fname == "sprintf")
+                    fmtIdx = 1;
+                else if (fname == "snprintf")
+                    fmtIdx = 2;
+                if (Call->getNumArgs() <= fmtIdx + 1)
+                    return;
+                const Expr* FmtArg = Call->getArg(fmtIdx)->IgnoreParenImpCasts();
+                if (!isa<StringLiteral>(FmtArg))
+                    return;
+                const Expr* NextArg = Call->getArg(fmtIdx + 1);
+                if (!NextArg->getType()->isPointerType())
+                    return;
+                SourceLocation Start = Call->getArg(fmtIdx)->getSourceRange().getBegin();
+                SourceLocation End = NextArg->getSourceRange().getBegin();
+                Rewrite.ReplaceText(CharSourceRange::getCharRange(Start, End), "");
+                mutations_log.push_back({13, "CWE-134 Uncontrolled Format String", "injected"});
             }
         }
 
@@ -329,7 +381,64 @@ public:
             }
         }
 
-        
+        // ── [추가] CWE-484: Switch break 누락 (Fallthrough) 주입 ──────────
+        if (targetPatternId == 0 || targetPatternId == 15) {
+            if (const BreakStmt* Break = Result.Nodes.getNodeAs<BreakStmt>("cwe484_break")) {
+                Rewrite.ReplaceText(Break->getSourceRange(), "/* break omitted (fallthrough) */");
+                mutations_log.push_back({15, "CWE-484 Omitted Break in Switch", "injected"});
+            }
+        }
+
+        // ── [추가] CWE-676: strncpy/strncat → strcpy/strcat (위험 함수) 주입 ──────────
+        if (targetPatternId == 0 || targetPatternId == 16) {
+            if (const CallExpr* Call = Result.Nodes.getNodeAs<CallExpr>("cwe676_call")) {
+                if (Call->getNumArgs() >= 2) {
+                    std::string destStr = getExprString(Call->getArg(0));
+                    std::string srcStr = getExprString(Call->getArg(1));
+                    if (!destStr.empty() && !srcStr.empty()) {
+                        const FunctionDecl* FD = Call->getDirectCallee();
+                        std::string cname = FD ? FD->getNameAsString() : "strncpy";
+                        std::string safe = (cname == "strncat") ? "strcat" : "strcpy";
+                        std::string mutatedCall = safe + "(" + destStr + ", " + srcStr + ")";
+                        Rewrite.ReplaceText(Call->getSourceRange(), mutatedCall);
+                        mutations_log.push_back({16, "CWE-676 Dangerous Function (strncpy -> strcpy)", "injected"});
+                    }
+                }
+            }
+        }
+
+        // ── [추가] CWE-482: 할당(=) → 비교(==) 오타 주입 ──────────
+        if (targetPatternId == 0 || targetPatternId == 17) {
+            if (const BinaryOperator* BinOp = Result.Nodes.getNodeAs<BinaryOperator>("cwe482_assign")) {
+                Rewrite.ReplaceText(BinOp->getOperatorLoc(), 1, "==");
+                mutations_log.push_back({17, "CWE-482 Comparing instead of Assigning", "injected"});
+            }
+        }
+
+        // ── [추가] CWE-481: 조건식 비교(==) → 할당(=) 주입 ──────────
+        if (targetPatternId == 0 || targetPatternId == 18) {
+            if (const BinaryOperator* CondOp = Result.Nodes.getNodeAs<BinaryOperator>("cwe481_cond")) {
+                Rewrite.ReplaceText(CondOp->getOperatorLoc(), 2, "=");
+                mutations_log.push_back({18, "CWE-481 Assigning instead of Comparing", "injected"});
+            }
+        }
+
+        // ── [추가] CWE-772: 자원 해제(fclose/close) 누락 주입 ──────────
+        if (targetPatternId == 0 || targetPatternId == 19) {
+            if (const CallExpr* Call = Result.Nodes.getNodeAs<CallExpr>("cwe772_call")) {
+                Rewrite.ReplaceText(Call->getSourceRange(), "/* fclose omitted */");
+                mutations_log.push_back({19, "CWE-772 Missing Release of Resource", "injected"});
+            }
+        }
+
+        // ── [추가] CWE-170: 널 종료(buf[i] = '\0') 누락 주입 ──────────
+        if (targetPatternId == 0 || targetPatternId == 20) {
+            if (const BinaryOperator* NullTerm = Result.Nodes.getNodeAs<BinaryOperator>("cwe170_nullterm")) {
+                Rewrite.ReplaceText(NullTerm->getSourceRange(), "/* null termination omitted */");
+                mutations_log.push_back({20, "CWE-170 Improper Null Termination", "injected"});
+            }
+        }
+
     }
 
 private:
@@ -338,7 +447,7 @@ private:
     ASTContext* Context = nullptr;
     int targetPatternId;
 
-    // 💡 마스킹 방지를 위한 블랙리스트 추가
+    // 마스킹 방지를 위한 블랙리스트 추가
     std::set<std::string> corrupted_pointers;
 };
 
@@ -355,8 +464,8 @@ public:
         if (all || patternId == 1) {
             Finder.addMatcher(
                 binaryOperator(isExpansionInMainFile(),
-                               hasOperatorName("*"),
-                               hasAncestor(declStmt()), // 💡 선언문 내부의 곱셈만 타겟팅 (추가)
+                               hasAnyOperatorName("*", "*="),
+                               hasAncestor(declStmt()), // 선언문 내부의 곱셈만 타겟팅 (추가)
                                hasAncestor(functionDecl().bind("parent_func"))).bind("cwe190"), // 바인딩 이름 수정 반영
                 &Callback);
         }
@@ -365,7 +474,17 @@ public:
             Finder.addMatcher(
                 binaryOperator(isExpansionInMainFile(),
                                anyOf(hasOperatorName("<"), hasOperatorName("<=")),
-                               hasAncestor(forStmt(hasAncestor(functionDecl().bind("parent_func"))))).bind("cwe193"),
+                               hasParent(forStmt(hasAncestor(functionDecl().bind("parent_func"))))).bind("cwe193"),
+                &Callback);
+            Finder.addMatcher(
+                binaryOperator(isExpansionInMainFile(),
+                               anyOf(hasOperatorName("<"), hasOperatorName("<=")),
+                               hasParent(whileStmt(hasAncestor(functionDecl().bind("parent_func"))))).bind("cwe193"),
+                &Callback);
+            Finder.addMatcher(
+                binaryOperator(isExpansionInMainFile(),
+                               hasOperatorName("!="),
+                               hasParent(forStmt(hasAncestor(functionDecl().bind("parent_func"))))).bind("cwe193"),
                 &Callback);
         }
 
@@ -392,12 +511,22 @@ public:
         // ── [교묘한 버전] CWE-476: NULL 포인터 방어 로직 탐색 ───────────
         if (all || patternId == 5) {
             Finder.addMatcher(
-                // if문 안에서 nullptr과 == 또는 != 로 비교하는 로직 찾기
+                // if문 안에서 nullptr/NULL과 == 또는 != 로 비교하는 로직 찾기
                 binaryOperator(isExpansionInMainFile(),
                                anyOf(hasOperatorName("=="), hasOperatorName("!=")),
-                               hasEitherOperand(ignoringParenImpCasts(cxxNullPtrLiteralExpr())),
+                               hasEitherOperand(ignoringParenImpCasts(
+                                   anyOf(cxxNullPtrLiteralExpr(), gnuNullExpr()))),
                                hasAncestor(ifStmt()),
                                hasAncestor(functionDecl().bind("parent_func"))).bind("cwe476_cond"),
+                &Callback);
+            Finder.addMatcher(
+                // if (!ptr) — 포인터-typed 피연산자의 논리부정 (동일한 null-검사 철자)
+                unaryOperator(isExpansionInMainFile(),
+                              hasOperatorName("!"),
+                              hasUnaryOperand(ignoringParenImpCasts(
+                                  declRefExpr(to(valueDecl(hasType(pointerType())))))),
+                              hasAncestor(ifStmt()),
+                              hasAncestor(functionDecl().bind("parent_func"))).bind("cwe476_not"),
                 &Callback);
         }
 
@@ -410,15 +539,30 @@ public:
                                hasAncestor(ifStmt()),
                                hasAncestor(functionDecl().bind("parent_func"))).bind("cwe682"),
                 &Callback);
+            Finder.addMatcher(
+                binaryOperator(isExpansionInMainFile(),
+                               anyOf(hasOperatorName("&&"), hasOperatorName("||"),
+                                     hasOperatorName("&"),  hasOperatorName("|")),
+                               hasAncestor(whileStmt()),
+                               hasAncestor(functionDecl().bind("parent_func"))).bind("cwe682"),
+                &Callback);
         }
 
-        // ── [추가] CWE-416: Use After Free 탐색 (nullptr 할당문 찾기) ────────────────────────
+        // ── [추가] CWE-416: Use After Free 탐색 (nullptr/NULL 할당문 찾기) ────────────────────────
         if (all || patternId == 7) {
             Finder.addMatcher(
                 binaryOperator(isExpansionInMainFile(),
                                hasOperatorName("="),
-                               hasRHS(cxxNullPtrLiteralExpr()), // 우항이 nullptr인 경우
+                               hasRHS(ignoringParenImpCasts(
+                                   anyOf(cxxNullPtrLiteralExpr(), gnuNullExpr()))),
                                hasAncestor(functionDecl().bind("parent_func"))).bind("cwe416_null_assign"),
+                &Callback);
+            // VarDecl nullptr 초기화 커버 (int* p = nullptr; + implicit-cast 래핑 대응)
+            Finder.addMatcher(
+                varDecl(isExpansionInMainFile(),
+                        hasInitializer(ignoringParenImpCasts(
+                            anyOf(cxxNullPtrLiteralExpr(), gnuNullExpr()))),
+                        hasAncestor(functionDecl().bind("parent_func"))).bind("cwe416_null_assign"),
                 &Callback);
         }
 
@@ -429,6 +573,12 @@ public:
                 cxxNewExpr(isExpansionInMainFile(),
                            isArray(), // 단일 객체가 아닌 배열 할당인지 확인
                            hasAncestor(functionDecl().bind("parent_func"))).bind("cwe_oob_alloc"),
+                &Callback);
+            // C의 'malloc(size)' 형태 (new[] 와 동일한 축소 결함)
+            Finder.addMatcher(
+                callExpr(isExpansionInMainFile(),
+                         callee(functionDecl(hasName("malloc"))),
+                         hasAncestor(functionDecl().bind("parent_func"))).bind("cwe_oob_malloc"),
                 &Callback);
         }
 
@@ -441,20 +591,22 @@ public:
             Finder.addMatcher(
                 varDecl(isExpansionInMainFile(),
                         hasType(isInteger()),
-                        hasInitializer(ignoringImplicit(integerLiteral(equals(0)))),
+                        hasInitializer(ignoringParenImpCasts(integerLiteral(equals(0)))),
                         unless(hasAncestor(forStmt())), // for 루프 변수(int i = 0)는 제외
                         hasAncestor(functionDecl().bind("parent_func"))).bind("cwe457_decl"),
                 &Callback);
         }
 
-        // ── [수정] CWE-369: 0으로 나누기 (방어문 == 오타 유발) 탐색 ──────────
+        // ── [수정] CWE-369: 0으로 나누기 (방어문 ==/!= 오타 유발) 탐색 ──────────
         if (all || patternId == 10) {
             Finder.addMatcher(
                 ifStmt(isExpansionInMainFile(),
                        hasCondition(
-                           // 조건식 안에 '== 0' 또는 '0 ==' 이 있는지 탐색
-                           binaryOperator(hasOperatorName("=="),
-                                          hasEitherOperand(integerLiteral(equals(0)))).bind("cwe369_cond")
+                           ignoringParenImpCasts(
+                               binaryOperator(hasAnyOperatorName("==", "!="),
+                                              hasEitherOperand(ignoringParenImpCasts(
+                                                  integerLiteral(equals(0))))).bind("cwe369_cond")
+                           )
                        ),
                        hasAncestor(functionDecl().bind("parent_func"))).bind("cwe369_if"),
                 &Callback);
@@ -474,7 +626,8 @@ public:
             Finder.addMatcher(
                 callExpr(isExpansionInMainFile(),
                          callee(functionDecl(hasAnyName("memcpy", "memset", "memmove"))),
-                         hasArgument(2, binaryOperator(hasOperatorName("*")).bind("cwe131_binop")),
+                         hasArgument(2, ignoringParenImpCasts(
+                             binaryOperator(hasOperatorName("*")).bind("cwe131_binop"))),
                          hasAncestor(functionDecl().bind("parent_func"))).bind("cwe131_call"),
                 &Callback);
         }
@@ -483,7 +636,7 @@ public:
         if (all || patternId == 13) {
             Finder.addMatcher(
                 callExpr(isExpansionInMainFile(),
-                         callee(functionDecl(hasAnyName("printf", "fprintf", "sprintf"))),
+                         callee(functionDecl(hasAnyName("printf", "fprintf", "sprintf", "snprintf"))),
                          hasAncestor(functionDecl().bind("parent_func"))).bind("cwe134_call"),
                 &Callback);
         }
@@ -493,6 +646,86 @@ public:
             Finder.addMatcher(
                 cxxDeleteExpr(isExpansionInMainFile(),
                               hasAncestor(functionDecl().bind("parent_func"))).bind("cwe415_delete"),
+                &Callback);
+        }
+
+        // ── [추가] CWE-484: switch 내부 break문 찾기 (생략 → fallthrough) ──────────
+        if (all || patternId == 15) {
+            Finder.addMatcher(
+                breakStmt(isExpansionInMainFile(),
+                          hasAncestor(switchStmt()),
+                          hasAncestor(functionDecl().bind("parent_func"))).bind("cwe484_break"),
+                &Callback);
+        }
+
+        // ── [추가] CWE-676: strncpy/strncat 호출 찾기 (→ strcpy/strcat 치환) ──────────
+        if (all || patternId == 16) {
+            Finder.addMatcher(
+                callExpr(isExpansionInMainFile(),
+                         callee(functionDecl(hasAnyName("strncpy", "strncat"))),
+                         hasAncestor(functionDecl().bind("parent_func"))).bind("cwe676_call"),
+                &Callback);
+        }
+
+        // ── [추가] CWE-482: nullptr 대입 제외 일반 할당문 찾기 (→ == 치환) ──────────
+        // CWE-416(UAF)과 겹치지 않도록 우항이 nullptr/NULL인 경우는 제외
+        // CWE-170(null-termination idiom: arr[k]='\0'/0)과 겹치지 않도록
+        // LHS가 array-subscript이고 RHS가 null 문자/0 리터럴인 경우는 제외 (p20 사이트 보호)
+        if (all || patternId == 17) {
+            Finder.addMatcher(
+                binaryOperator(isExpansionInMainFile(),
+                               hasOperatorName("="),
+                               hasRHS(unless(ignoringParenCasts(
+                                   anyOf(cxxNullPtrLiteralExpr(), gnuNullExpr())))),
+                               unless(allOf(hasLHS(arraySubscriptExpr()),
+                                            hasRHS(ignoringParenCasts(
+                                                anyOf(characterLiteral(equals(0)),
+                                                      integerLiteral(equals(0))))))),
+                               hasAncestor(compoundStmt()),
+                               hasAncestor(functionDecl().bind("parent_func"))).bind("cwe482_assign"),
+                &Callback);
+        }
+
+        // ── [추가] CWE-481: if 조건식의 == 비교 찾기 (→ = 치환, 0-비교 제외) ──────────
+        // CWE-369(0과의 == 비교)와 겹치지 않도록 0 리터럴 피연산자는 제외
+        // CWE-476(null과의 == 비교)과 겹치지 않도록 nullptr/NULL 피연산자도 제외
+        if (all || patternId == 18) {
+            Finder.addMatcher(
+                ifStmt(isExpansionInMainFile(),
+                       hasCondition(
+                           ignoringParenImpCasts(
+                               binaryOperator(hasOperatorName("=="),
+                                              unless(hasEitherOperand(ignoringParenImpCasts(
+                                                  integerLiteral(equals(0))))),
+                                              unless(hasEitherOperand(ignoringParenImpCasts(
+                                                  anyOf(cxxNullPtrLiteralExpr(),
+                                                        gnuNullExpr()))))
+                                             ).bind("cwe481_cond")
+                           )
+                       ),
+                       hasAncestor(functionDecl().bind("parent_func"))).bind("cwe481_if"),
+                &Callback);
+        }
+
+        // ── [추가] CWE-772: 자원 해제(fclose/close/pclose/closedir) 호출 찾기 (생략 주입) ──────────
+        if (all || patternId == 19) {
+            Finder.addMatcher(
+                callExpr(isExpansionInMainFile(),
+                         callee(functionDecl(hasAnyName("fclose", "close", "pclose", "closedir"))),
+                         hasAncestor(functionDecl().bind("parent_func"))).bind("cwe772_call"),
+                &Callback);
+        }
+
+        // ── [추가] CWE-170: 배열 원소 널 종료(buf[i] = '\0'/0) 찾기 (생략 주입) ──────────
+        if (all || patternId == 20) {
+            Finder.addMatcher(
+                binaryOperator(isExpansionInMainFile(),
+                               hasOperatorName("="),
+                               hasLHS(arraySubscriptExpr()),
+                               hasRHS(ignoringParenCasts(
+                                   anyOf(characterLiteral(equals(0)), integerLiteral(equals(0)))
+                               )),
+                               hasAncestor(functionDecl().bind("parent_func"))).bind("cwe170_nullterm"),
                 &Callback);
         }
     
@@ -553,13 +786,6 @@ private:
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
-// [US-04] Z3 SMT 제약 풀이 (타임아웃 포함)
-// ─────────────────────────────────────────────────────────────────────────────
-void solveConstraintWithTimeout() {
-    // TODO(US-04): wire real path constraints — currently stub
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
 // MutationEngine 메인 클래스
 // ─────────────────────────────────────────────────────────────────────────────
 class MutationEngine {
@@ -579,7 +805,7 @@ public:
         // [T10] 패턴 ID 유효성 검사
         if (patternId != 0 && PATTERN_REGISTRY.find(patternId) == PATTERN_REGISTRY.end()) {
             outputError("Invalid pattern-id: " + std::to_string(patternId) +
-                        ". Must be 0 (all) or 1~14.");
+                        ". Must be 0 (all) or 1~20.");
             return 1;
         }
 
@@ -604,8 +830,7 @@ public:
             return 1;
         }
 
-        // Z3 제약 풀이
-        solveConstraintWithTimeout();
+        // [US-04] Real path-constraint wiring point (backend SMT solver owns constraints; engine stays AST-only).
 
         // JSON 출력 (재컴파일은 백엔드 _compile_regular이 담당하므로 여기서 수행하지 않음)
         std::cout << "{";
