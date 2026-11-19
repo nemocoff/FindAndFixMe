@@ -30,8 +30,76 @@ AFL_SOURCE_DIRS = [
 CRASH_EXEC_FREQ = 0.001
 CORNER_CASE_THRESHOLD = 0.15   # 15% 미만 = 코너 케이스
 
-# Docker 이미지는 환경변수로 오버라이드 가능 (기본값: 로컬 빌드 이미지)
-DOCKER_IMAGE = os.environ.get("DOCKER_IMAGE", "findandfixme/aflplusplus:latest")
+# DOCKER_IMAGE 단일 진실 원천: backend.api.DOCKER_IMAGE (env override 포함).
+# 순환 import 방지용 fallback — api 부분 초기화 시점에는 동일 기본값 사용.
+try:
+    from backend.api import DOCKER_IMAGE  # type: ignore
+except Exception:
+    DOCKER_IMAGE = os.environ.get("DOCKER_IMAGE", "findandfixme/aflplusplus:latest")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# [P0-2] Docker 실행 단일 진입점 — backend.api._run_cmd_in_docker 로 통일
+# ─────────────────────────────────────────────────────────────────────────────
+# 이 모듈의 모든 샌드박스 실행은 _sandbox_docker_run() 을 경유하며, 실제 실행은
+# backend.api._run_cmd_in_docker 에 위임한다 (DooD 마운트/env 규약 단일화:
+#  --rm -i, --network none, --user <uid>, -v <host>:<container>, -e K=V).
+# backend.api import 가 불가능한 독립 실행 시에만 동일한 규약을 그대로 재현하는
+# 폴백으로 실행한다 (런타임 lazy import 이므로 api 로딩 후 호출 시 항상 위임 성공).
+
+def _api_host_mount(native_dir: str) -> str:
+    """DooD-aware 호스트 마운트 경로. backend.api._host_to_docker_mount 우선."""
+    try:
+        from backend.api import _host_to_docker_mount as _mount
+        return _mount(native_dir)
+    except Exception:
+        return _get_host_absolute_path(native_dir)
+
+
+def _sandbox_docker_run(inner_cmd: list, mounts: dict, env: dict = None,
+                        timeout: int = 60, stdin_data: bytes = None):
+    """샌드박스 이미지 안에서 inner_cmd 실행. backend.api._run_cmd_in_docker 위임."""
+    try:
+        from backend.api import _run_cmd_in_docker as _run
+    except Exception:
+        _run = None
+    if _run is not None:
+        return _run(inner_cmd, mounts=mounts, env=env,
+                    timeout=timeout, stdin_data=stdin_data)
+    # backend.api 를 import 할 수 없을 때만 아래 standalone 폴백으로 진행
+    # (위임 호출 자체의 실패는 그대로 전파하여 이중 실행을 방지한다)
+    try:
+        _img = DOCKER_IMAGE
+        try:
+            from backend.api import DOCKER_IMAGE as _api_img
+            _img = _api_img
+        except Exception:
+            pass
+        try:
+            _uid = f"{os.getuid()}:{os.getgid()}"
+        except AttributeError:
+            _uid = "root"
+        _docker_cmd = [
+            "docker", "run", "--rm", "-i",
+            "--network", "none",
+            "--user", _uid,
+        ]
+        for _h, _c in (mounts or {}).items():
+            _docker_cmd.extend(["-v", f"{_h}:{_c}"])
+        if env:
+            for _k, _v in env.items():
+                _docker_cmd.extend(["-e", f"{_k}={_v}"])
+        _docker_cmd.append(_img)
+        _docker_cmd.extend(inner_cmd)
+        return subprocess.run(
+            _docker_cmd,
+            input=stdin_data,
+            capture_output=True,
+            timeout=timeout,
+        )
+    except Exception as _e:
+        print(f"[_sandbox_docker_run fallback] {_e}")
+        raise
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -50,11 +118,19 @@ def _get_host_project_root() -> str:
     
     host_path = None
     
-    # 1. Docker 컨테이너 내부인 경우, docker inspect로 호스트 마운트 소스 경로 조회 시도
+    # 1. Docker 컨테이너 내부인 경우, 호스트 마운트 소스 경로 조회 시도
+    # [P0-2] backend.api._run_subprocess 경유 (호스트 introspection용; sandbox 실행 아님)
     try:
         container_id = socket.gethostname()
-        res = subprocess.run(["docker", "inspect", container_id], capture_output=True, text=True, timeout=3)
-        if res.returncode == 0:
+        try:
+            from backend.api import _run_subprocess as _host_proc
+        except Exception:
+            _host_proc = None
+        if _host_proc is not None:
+            res = _host_proc(["docker", "inspect", container_id], timeout=3)
+        else:
+            res = None
+        if res is not None and res.returncode == 0:
             info = json.loads(res.stdout)
             if info and len(info) > 0:
                 mounts = info[0].get("Mounts", [])
@@ -187,8 +263,12 @@ def _run_afl_showmap_bulk(afl_binary_path: str, seed_dir: str) -> Dict[str, int]
     누적 커버리지 맵 {edge_id: total_hit_count} 를 반환합니다.
     Docker 컨테이너를 1회만 기동합니다.
     """
-    abs_binary = os.path.abspath(afl_binary_path).replace("\\", "/")
-    abs_seed_dir = os.path.abspath(seed_dir).replace("\\", "/")
+    # [P0-2] backend.api._run_cmd_in_docker 경유 (DooD-safe 마운트).
+    # 컨테이너 측 경로는 기존 posix 절대경로를 유지하고, 호스트 측만 변환한다.
+    native_binary = os.path.abspath(afl_binary_path)
+    native_seed_dir = os.path.abspath(seed_dir)
+    abs_binary = native_binary.replace("\\", "/")
+    abs_seed_dir = native_seed_dir.replace("\\", "/")
     prog_dir = os.path.dirname(abs_binary)
 
     print(f"\n[afl-showmap Bulk] Binary: {abs_binary}")
@@ -196,18 +276,13 @@ def _run_afl_showmap_bulk(afl_binary_path: str, seed_dir: str) -> Dict[str, int]
 
     # 임시 출력 파일 경로 (컨테이너 내부)
     container_out = f"{prog_dir}/.showmap_bulk_out"
+    local_out = os.path.join(os.path.dirname(native_binary), ".showmap_bulk_out")
 
-    cmd = [
-        "docker", "run", "--rm",
-        "--network", "none",
-        "--user", "root",
-        "-e", "AFL_NO_UI=1",
-        "-e", "AFL_SKIP_CPUFREQ=1",
-        "-e", "AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1",
-        "-e", "AFL_FORKSRV_INIT_TMOUT=5000",
-        "-v", f"{prog_dir}:{prog_dir}",
-        "-v", f"{abs_seed_dir}:{abs_seed_dir}",
-        DOCKER_IMAGE,
+    mounts = {_api_host_mount(os.path.dirname(native_binary)): prog_dir}
+    if abs_seed_dir != prog_dir:
+        mounts[_api_host_mount(native_seed_dir)] = abs_seed_dir
+
+    inner_cmd = [
         "afl-showmap",
         "-C",                    # 모든 입력의 커버리지 누적
         "-i", abs_seed_dir,      # 입력 디렉토리
@@ -215,26 +290,29 @@ def _run_afl_showmap_bulk(afl_binary_path: str, seed_dir: str) -> Dict[str, int]
         "--",
         abs_binary, "@@"         # @@는 afl-showmap이 각 시드 경로로 대체
     ]
+    env = {
+        "AFL_NO_UI": "1",
+        "AFL_SKIP_CPUFREQ": "1",
+        "AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES": "1",
+        "AFL_FORKSRV_INIT_TMOUT": "5000",
+    }
 
-    print(f"[afl-showmap Bulk] Command: {' '.join(cmd)}")
+    print(f"[afl-showmap Bulk] Command: afl-showmap -C -i {abs_seed_dir} -o {container_out} -- {abs_binary} @@")
 
     try:
-        result = subprocess.run(cmd, capture_output=True, timeout=120)
-        stderr_str = result.stderr.decode("utf-8", errors="ignore")
-        stdout_str = result.stdout.decode("utf-8", errors="ignore")
+        result = _sandbox_docker_run(inner_cmd, mounts=mounts, env=env, timeout=120)
+        stderr_str = result.stderr.decode("utf-8", errors="ignore") if isinstance(result.stderr, bytes) else (result.stderr or "")
+        stdout_str = result.stdout.decode("utf-8", errors="ignore") if isinstance(result.stdout, bytes) else (result.stdout or "")
         print(f"[afl-showmap Bulk] Return code: {result.returncode}")
         if stderr_str:
             print(f"[afl-showmap Bulk] stderr: {stderr_str[:300]}")
-    except subprocess.TimeoutExpired:
-        print("[afl-showmap Bulk] Timeout!")
-        return {}
     except Exception as e:
         print(f"[afl-showmap Bulk] Exception: {e}")
         return {}
 
     # 출력 파일 파싱: "edge_id:hit_count" 형식
     coverage_map = {}
-    out_host = container_out  # 동일 경로로 마운트됨
+    out_host = local_out  # 동일 디렉토리를 마운트했으므로 로컬 경로로 읽음
     if os.path.exists(out_host):
         try:
             with open(out_host, "r") as f:
@@ -267,21 +345,20 @@ def _run_afl_showmap_bulk_stdin(afl_binary_path: str, seed_dir: str) -> Dict[str
     각 시드를 순차적으로 처리하되, Docker는 1회만 기동.
     (afl-showmap -i stdin 모드)
     """
-    abs_binary = os.path.abspath(afl_binary_path).replace("\\", "/")
-    abs_seed_dir = os.path.abspath(seed_dir).replace("\\", "/")
+    # [P0-2] backend.api._run_cmd_in_docker 경유 (DooD-safe 마운트)
+    native_binary = os.path.abspath(afl_binary_path)
+    native_seed_dir = os.path.abspath(seed_dir)
+    abs_binary = native_binary.replace("\\", "/")
+    abs_seed_dir = native_seed_dir.replace("\\", "/")
     prog_dir = os.path.dirname(abs_binary)
     container_out = f"{prog_dir}/.showmap_stdin_out"
+    local_out = os.path.join(os.path.dirname(native_binary), ".showmap_stdin_out")
 
-    cmd = [
-        "docker", "run", "--rm",
-        "--network", "none",
-        "--user", "root",
-        "-e", "AFL_NO_UI=1",
-        "-e", "AFL_SKIP_CPUFREQ=1",
-        "-e", "AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1",
-        "-v", f"{prog_dir}:{prog_dir}",
-        "-v", f"{abs_seed_dir}:{abs_seed_dir}",
-        DOCKER_IMAGE,
+    mounts = {_api_host_mount(os.path.dirname(native_binary)): prog_dir}
+    if abs_seed_dir != prog_dir:
+        mounts[_api_host_mount(native_seed_dir)] = abs_seed_dir
+
+    inner_cmd = [
         "afl-showmap",
         "-C",
         "-i", abs_seed_dir,
@@ -289,18 +366,23 @@ def _run_afl_showmap_bulk_stdin(afl_binary_path: str, seed_dir: str) -> Dict[str
         "--",
         abs_binary
     ]
+    env = {
+        "AFL_NO_UI": "1",
+        "AFL_SKIP_CPUFREQ": "1",
+        "AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES": "1",
+    }
 
     try:
-        result = subprocess.run(cmd, capture_output=True, timeout=120)
+        result = _sandbox_docker_run(inner_cmd, mounts=mounts, env=env, timeout=120)
         print(f"[afl-showmap stdin] Return code: {result.returncode}")
     except Exception as e:
         print(f"[afl-showmap stdin] Exception: {e}")
         return {}
 
     coverage_map = {}
-    if os.path.exists(container_out):
+    if os.path.exists(local_out):
         try:
-            with open(container_out, "r") as f:
+            with open(local_out, "r") as f:
                 for line in f:
                     line = line.strip()
                     if ":" in line:
@@ -310,7 +392,7 @@ def _run_afl_showmap_bulk_stdin(afl_binary_path: str, seed_dir: str) -> Dict[str
                                 coverage_map[parts[0].strip()] = int(parts[1].strip())
                             except ValueError:
                                 pass
-            os.remove(container_out)
+            os.remove(local_out)
         except Exception as e:
             print(f"[afl-showmap stdin] Parse failed: {e}")
 
@@ -332,7 +414,10 @@ def _run_afl_showmap_per_seed(
     if not seed_files:
         return {}
 
-    abs_binary = os.path.abspath(afl_binary_path).replace("\\", "/")
+    # [P0-2] 로컬 FS 작업은 native 경로, 컨테이너 내 참조는 posix 경로로 분리
+    native_binary = os.path.abspath(afl_binary_path)
+    native_prog_dir = os.path.dirname(native_binary)
+    abs_binary = native_binary.replace("\\", "/")
     prog_dir = os.path.dirname(abs_binary)
 
     # 시드 수 제한
@@ -341,10 +426,12 @@ def _run_afl_showmap_per_seed(
 
     # 임시 디렉토리에 시드 수집 (여러 AFL 디렉토리에서 모인 파일들을 한 곳에)
     import shutil
-    tmp_seed_dir = os.path.join(prog_dir, ".showmap_seeds_tmp")
-    tmp_maps_dir = os.path.join(prog_dir, ".showmap_maps_tmp")
+    tmp_seed_dir = os.path.join(native_prog_dir, ".showmap_seeds_tmp")
+    tmp_maps_dir = os.path.join(native_prog_dir, ".showmap_maps_tmp")
     os.makedirs(tmp_seed_dir, exist_ok=True)
     os.makedirs(tmp_maps_dir, exist_ok=True)
+    c_tmp_seed_dir = tmp_seed_dir.replace("\\", "/")
+    c_tmp_maps_dir = tmp_maps_dir.replace("\\", "/")
 
     # 심볼릭 링크 없이 복사 (Windows 호환)
     seed_index = {}  # 임시이름 → 원본경로
@@ -370,44 +457,40 @@ def _run_afl_showmap_per_seed(
     # Docker 1회 기동으로 컨테이너 내부에서 루프 실행
     script = "#!/bin/sh\nset -e\n"
     for seed_name in seed_index.keys():
-        seed_path = f"{tmp_seed_dir}/{seed_name}"
-        map_path = f"{tmp_maps_dir}/{seed_name}.map"
+        seed_path = f"{c_tmp_seed_dir}/{seed_name}"
+        map_path = f"{c_tmp_maps_dir}/{seed_name}.map"
         # stdin 모드: cat seed | afl-showmap
         script += (
             f"AFL_NO_UI=1 AFL_SKIP_CPUFREQ=1 AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1 "
             f"afl-showmap -o {map_path} -- {abs_binary} < {seed_path} 2>/dev/null || true\n"
         )
 
-    script_path = os.path.join(prog_dir, ".showmap_batch.sh")
+    script_path = os.path.join(native_prog_dir, ".showmap_batch.sh")
+    c_script_path = script_path.replace("\\", "/")
     with open(script_path, "w", newline="\n") as f:
         f.write(script)
 
-    # 실행 권한 부여 (Linux 컨테이너에서)
-    cmd = [
-        "docker", "run", "--rm",
-        "--network", "none",
-        "--user", "root",
-        "-e", "AFL_NO_UI=1",
-        "-e", "AFL_SKIP_CPUFREQ=1",
-        "-e", "AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1",
-        "-v", f"{prog_dir}:{prog_dir}",
-        "-v", f"{tmp_seed_dir}:{tmp_seed_dir}",
-        "-v", f"{tmp_maps_dir}:{tmp_maps_dir}",
-        DOCKER_IMAGE,
-        "sh", script_path
-    ]
+    # [P0-2] 실행 권한 부여 불필요 — backend.api._run_cmd_in_docker 경유 (DooD-safe 마운트)
+    mounts = {
+        _api_host_mount(native_prog_dir): prog_dir,
+        _api_host_mount(tmp_seed_dir): c_tmp_seed_dir,
+        _api_host_mount(tmp_maps_dir): c_tmp_maps_dir,
+    }
+    env = {
+        "AFL_NO_UI": "1",
+        "AFL_SKIP_CPUFREQ": "1",
+        "AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES": "1",
+    }
 
     print(f"[afl-showmap PerSeed] Running batch script in 1 Docker call...")
     per_seed_maps = {}
     try:
         try:
-            result = subprocess.run(cmd, capture_output=True, timeout=300)
-            stderr_str = result.stderr.decode("utf-8", errors="ignore")
+            result = _sandbox_docker_run(["sh", c_script_path], mounts=mounts, env=env, timeout=300)
+            stderr_str = result.stderr.decode("utf-8", errors="ignore") if isinstance(result.stderr, bytes) else (result.stderr or "")
             print(f"[afl-showmap PerSeed] Return code: {result.returncode}")
             if stderr_str and len(stderr_str) < 500:
                 print(f"[afl-showmap PerSeed] stderr: {stderr_str}")
-        except subprocess.TimeoutExpired:
-            print("[afl-showmap PerSeed] Batch timeout!")
         except Exception as e:
             print(f"[afl-showmap PerSeed] Exception: {e}")
 
@@ -456,25 +539,23 @@ def _extract_function_names_via_nm(binary_path: str) -> Dict[str, str]:
     {주소: 함수명} 딕셔너리를 반환합니다.
     Docker 1회 실행.
     """
+    # [P0-2] backend.api._run_cmd_in_docker 경유 (DooD-safe 마운트)
+    native_prog_dir = os.path.dirname(os.path.abspath(binary_path))
     abs_binary = os.path.abspath(binary_path).replace("\\", "/")
     prog_dir = os.path.dirname(abs_binary)
 
     print(f"\n[nm Symbol Table] Extracting symbols from: {abs_binary}")
 
-    cmd = [
-        "docker", "run", "--rm",
-        "--network", "none",
-        "--user", "root",
-        "-v", f"{prog_dir}:{prog_dir}",
-        DOCKER_IMAGE,
+    mounts = {_api_host_mount(native_prog_dir): prog_dir}
+    inner_cmd = [
         "nm", "--demangle", "--defined-only", "-n",
         abs_binary
     ]
 
     try:
-        result = subprocess.run(cmd, capture_output=True, timeout=30)
-        stdout_str = result.stdout.decode("utf-8", errors="ignore")
-        stderr_str = result.stderr.decode("utf-8", errors="ignore")
+        result = _sandbox_docker_run(inner_cmd, mounts=mounts, timeout=30)
+        stdout_raw = result.stdout
+        stdout_str = stdout_raw.decode("utf-8", errors="ignore") if isinstance(stdout_raw, bytes) else (stdout_raw or "")
         print(f"[nm Symbol Table] Return code: {result.returncode}, output lines: {len(stdout_str.splitlines())}")
     except Exception as e:
         print(f"[nm Symbol Table] Exception: {e}")
@@ -586,53 +667,48 @@ def _run_binary_in_docker(binary_path: str, stdin_data: bytes) -> Tuple[str, int
     stderr([ENTER] 0x...) 함수 추적 로그를 반환합니다.
 
     exec_frequency 계산에는 사용하지 않습니다 (afl-showmap으로 대체됨).
+
+    [P0-2] backend.api._run_cmd_in_docker 경유 (DooD-safe 마운트).
     """
-    import subprocess
+    prog_dir_host = os.path.dirname(os.path.abspath(binary_path))
     abs_binary_path = os.path.abspath(binary_path).replace("\\", "/")
     prog_target_dir = os.path.dirname(abs_binary_path)
-    mounts_opt = f"{prog_target_dir}:{prog_target_dir}"
+    mounts = {_api_host_mount(prog_dir_host): prog_target_dir}
 
     lib_dirs = set()
-    if os.path.exists(prog_target_dir):
-        for root_p, _, files_p in os.walk(prog_target_dir):
+    if os.path.exists(prog_dir_host):
+        for root_p, _, files_p in os.walk(prog_dir_host):
             for fp in files_p:
                 if fp.endswith(".so") or ".so." in fp:
                     lib_dirs.add(root_p.replace("\\", "/"))
                     break
 
-    env_opts = []
+    env = None
     if lib_dirs:
-        env_opts = ["-e", f"LD_LIBRARY_PATH={':'.join(lib_dirs)}"]
+        env = {"LD_LIBRARY_PATH": ":".join(sorted(lib_dirs))}
 
     container_binary = abs_binary_path
 
     import uuid
-    prog_dir_host = os.path.dirname(os.path.abspath(binary_path))
     temp_seed_name = f"temp_seed_{uuid.uuid4().hex[:12]}"
     temp_seed_host = os.path.join(prog_dir_host, temp_seed_name)
 
-    cmd = [
-        "docker", "run", "--rm", "-i"
-    ] + env_opts + [
-        "--network", "none",
-        "--user", "root",
-        "-v", mounts_opt,
-        DOCKER_IMAGE,
-        container_binary
-    ]
+    inner_cmd = [container_binary]
 
     try:
         with open(temp_seed_host, "wb") as f:
             f.write(stdin_data)
-        container_seed = os.path.join(os.path.dirname(abs_binary_path), temp_seed_name)
-        cmd.append(container_seed)
+        container_seed = os.path.join(os.path.dirname(abs_binary_path), temp_seed_name).replace("\\", "/")
+        inner_cmd.append(container_seed)
     except Exception as e:
         print(f"[Trace Capture] Warning: failed to write temp seed file: {e}")
         temp_seed_host = None
 
     try:
-        res = subprocess.run(cmd, input=stdin_data, capture_output=True, timeout=10)
-        stderr_str = res.stderr.decode("utf-8", errors="ignore")
+        res = _sandbox_docker_run(inner_cmd, mounts=mounts, env=env,
+                                  timeout=10, stdin_data=stdin_data)
+        stderr_raw = res.stderr
+        stderr_str = stderr_raw.decode("utf-8", errors="ignore") if isinstance(stderr_raw, bytes) else (stderr_raw or "")
         return stderr_str, res.returncode
     except Exception as e:
         print(f"[Trace Capture] Error running binary: {e}")
@@ -659,41 +735,40 @@ def _parse_execution_addresses(stderr_output: str) -> List[str]:
 
 
 def _resolve_addresses_with_addr2line(binary_path: str, addresses: List[str]) -> List[str]:
-    """addr2line을 Docker 내부에서 호출하여 메모리 주소를 demangle된 실제 C++ 함수명으로 변환"""
+    """addr2line을 Docker 내부에서 호출하여 메모리 주소를 demangle된 실제 C++ 함수명으로 변환
+
+    [P0-2] backend.api._run_cmd_in_docker 경유 (DooD-safe 마운트).
+    """
     if not addresses:
         return []
 
+    prog_dir_host = os.path.dirname(os.path.abspath(binary_path))
     abs_binary_path = os.path.abspath(binary_path).replace("\\", "/")
     prog_target_dir = os.path.dirname(abs_binary_path)
-    mounts_opt = f"{prog_target_dir}:{prog_target_dir}"
+    mounts = {_api_host_mount(prog_dir_host): prog_target_dir}
 
     lib_dirs = set()
-    if os.path.exists(prog_target_dir):
-        for root_p, _, files_p in os.walk(prog_target_dir):
+    if os.path.exists(prog_dir_host):
+        for root_p, _, files_p in os.walk(prog_dir_host):
             for fp in files_p:
                 if fp.endswith(".so") or ".so." in fp:
                     lib_dirs.add(root_p.replace("\\", "/"))
                     break
 
-    env_opts = []
+    env = None
     if lib_dirs:
-        env_opts = ["-e", f"LD_LIBRARY_PATH={':'.join(lib_dirs)}"]
+        env = {"LD_LIBRARY_PATH": ":".join(sorted(lib_dirs))}
 
     container_binary = abs_binary_path
 
-    cmd = [
-        "docker", "run", "--rm", "-i"
-    ] + env_opts + [
-        "--network", "none",
-        "--user", "root",
-        "-v", mounts_opt,
-        DOCKER_IMAGE,
+    inner_cmd = [
         "addr2line", "-f", "-C", "-e", container_binary
     ] + addresses
 
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
-        stdout_str = res.stdout if res.stdout else ""
+        res = _sandbox_docker_run(inner_cmd, mounts=mounts, env=env, timeout=10)
+        stdout_raw = res.stdout
+        stdout_str = stdout_raw.decode("utf-8", errors="ignore") if isinstance(stdout_raw, bytes) else (stdout_raw or "")
         lines = stdout_str.splitlines()
         demangled_names = []
         for i in range(0, len(lines), 2):
@@ -1112,7 +1187,7 @@ def build_trace_tree(program_id: int, db: TraceDBManager) -> Dict[str, Any]:
         conn.row_factory = sqlite3.Row
 
         cc_nodes = conn.execute(
-            "SELECT c.trace_id, c.exec_frequency, c.code_location FROM CornerCaseNode c JOIN DynamicTrace t ON c.trace_id=t.id WHERE t.program_id=?",
+            "SELECT c.id, c.trace_id, c.exec_frequency, c.code_location FROM CornerCaseNode c JOIN DynamicTrace t ON c.trace_id=t.id WHERE t.program_id=?",
             (program_id,),
         ).fetchall()
 
@@ -1120,9 +1195,9 @@ def build_trace_tree(program_id: int, db: TraceDBManager) -> Dict[str, Any]:
         for row in cc_nodes:
             try:
                 tid = row["trace_id"]
-                cc_map[tid] = dict(row)
+                cc_map[tid] = {"cc_id": row["id"], "trace_id": tid, "exec_frequency": row["exec_frequency"], "code_location": row["code_location"]}
             except (TypeError, IndexError):
-                cc_map[row[0]] = {"trace_id": row[0], "exec_frequency": row[1], "code_location": row[2]}
+                cc_map[row[1]] = {"cc_id": row[0], "trace_id": row[1], "exec_frequency": row[2], "code_location": row[3]}
 
         traces = conn.execute(
             "SELECT id, source, execution_path FROM DynamicTrace WHERE program_id = ?", (program_id,)
@@ -1136,6 +1211,8 @@ def build_trace_tree(program_id: int, db: TraceDBManager) -> Dict[str, Any]:
         "node_id": "root",
         "hit_count": len(traces),
         "is_corner_case": False,
+        "corner_count": 0,
+        "corner_ids": [],
         "children": []
     }
 
@@ -1186,6 +1263,10 @@ def build_trace_tree(program_id: int, db: TraceDBManager) -> Dict[str, Any]:
                             f"// Path: {cc_info['code_location']}"
                         )
                         child["frequency"] = cc_info["exec_frequency"]
+                        _ids = child.setdefault("corner_ids", [])
+                        if cc_info["cc_id"] not in _ids:
+                            _ids.append(cc_info["cc_id"])
+                        child["corner_count"] = len(_ids)
                     current = child
                     found = True
                     break
@@ -1197,6 +1278,8 @@ def build_trace_tree(program_id: int, db: TraceDBManager) -> Dict[str, Any]:
                     "node_id": f"node_{t_id}_{step}",
                     "hit_count": 1,
                     "is_corner_case": is_cc_node,
+                    "corner_count": 0,
+                    "corner_ids": [],
                     "children": []
                 }
                 if is_cc_node:
@@ -1207,6 +1290,8 @@ def build_trace_tree(program_id: int, db: TraceDBManager) -> Dict[str, Any]:
                         f"// Path: {cc_info['code_location']}"
                     )
                     new_node["frequency"] = cc_info["exec_frequency"]
+                    new_node["corner_ids"] = [cc_info["cc_id"]]
+                    new_node["corner_count"] = 1
 
                 current["children"].append(new_node)
                 current = new_node

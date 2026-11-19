@@ -193,6 +193,29 @@ class TraceDBManager:
                 cursor.execute("ALTER TABLE MutantRecord ADD COLUMN output_div_rate REAL")
             except Exception:
                 pass
+            # migration: blind evaluation 컬럼 추가 (오염 없는 fresh-seed 블라인드 트랙)
+            # 기존 행은 NULL 유지 → 구 validate 행과 호환 (history 렌더 시 .get 가드).
+            for _blind_ddl in (
+                "ALTER TABLE MutantRecord ADD COLUMN blind_survival REAL",
+                "ALTER TABLE MutantRecord ADD COLUMN blind_diverged INTEGER",
+                "ALTER TABLE MutantRecord ADD COLUMN blind_found INTEGER",
+                "ALTER TABLE MutantRecord ADD COLUMN blind_ttfc REAL",
+                "ALTER TABLE MutantRecord ADD COLUMN blind_seed_hash TEXT",
+            ):
+                try:
+                    cursor.execute(_blind_ddl)
+                except Exception:
+                    pass
+
+            # migration: ASan lens columns for blind evaluation Phase 1b (second observation channel)
+            for _asan_ddl in (
+                "ALTER TABLE MutantRecord ADD COLUMN asan_diverged INTEGER",
+                "ALTER TABLE MutantRecord ADD COLUMN asan_finding TEXT",
+            ):
+                try:
+                    cursor.execute(_asan_ddl)
+                except Exception:
+                    pass
 
             # 6. DependencyCache (빌드 바이너리 캐시 트래커)
             cursor.execute('''
@@ -293,6 +316,39 @@ class TraceDBManager:
             )
             conn.commit()
 
+    def update_mutant_blind(self, mutant_id: int, blind_survival: float,
+                            blind_diverged: int, blind_found: int,
+                            blind_ttfc: Optional[float],
+                            blind_seed_hash: str,
+                            asan_diverged: int = 0,
+                            asan_finding: str = "none") -> None:
+        """블라인드 평가 결과Persist. blind_found는 0/1."""
+        with get_db_connection(self.db_path) as conn:
+            for _ddl in (
+                "ALTER TABLE MutantRecord ADD COLUMN blind_survival REAL",
+                "ALTER TABLE MutantRecord ADD COLUMN blind_diverged INTEGER",
+                "ALTER TABLE MutantRecord ADD COLUMN blind_found INTEGER",
+                "ALTER TABLE MutantRecord ADD COLUMN blind_ttfc REAL",
+                "ALTER TABLE MutantRecord ADD COLUMN blind_seed_hash TEXT",
+                "ALTER TABLE MutantRecord ADD COLUMN asan_diverged INTEGER",
+                "ALTER TABLE MutantRecord ADD COLUMN asan_finding TEXT",
+            ):
+                try:
+                    conn.execute(_ddl)
+                except Exception:
+                    pass
+            conn.execute(
+                """UPDATE MutantRecord
+                   SET blind_survival=?, blind_diverged=?, blind_found=?,
+                       blind_ttfc=?, blind_seed_hash=?,
+                       asan_diverged=?, asan_finding=?,
+                       validated_at=CURRENT_TIMESTAMP
+                   WHERE id=?""",
+                (blind_survival, blind_diverged, blind_found, blind_ttfc, blind_seed_hash,
+                 asan_diverged, asan_finding, mutant_id)
+            )
+            conn.commit()
+
     # ─────────────────────────────────────────────
     # 조회 헬퍼
     # ─────────────────────────────────────────────
@@ -349,6 +405,13 @@ class TraceDBManager:
                     m.created_at,
                     m.injected_pattern_name,
                     m.output_div_rate,
+                    m.blind_survival,
+                    m.blind_diverged,
+                    m.blind_found,
+                    m.blind_ttfc,
+                    m.blind_seed_hash,
+                    m.asan_diverged,
+                    m.asan_finding,
                     t.file_path,
                     t.original_code,
                     t.source_file_path,
