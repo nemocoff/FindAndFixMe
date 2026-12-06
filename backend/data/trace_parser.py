@@ -28,7 +28,16 @@ AFL_SOURCE_DIRS = [
 
 # crashes/hangs는 exec_frequency가 정의상 0.001로 고정
 CRASH_EXEC_FREQ = 0.001
-CORNER_CASE_THRESHOLD = 0.15   # 15% 미만 = 코너 케이스
+CORNER_CASE_THRESHOLD = 0.15   # [폴백/옵션] 기존 함수빈도 경로에서만 사용 — 합성 타겟(minirec) 호환용으로 유지
+# [기본 경로] showmap 엣지 희소성 하위 1% 미만 = 코너 케이스 (논문용 정의).
+#   rarity(e) = hits(e)/N          (엣지 e를 hit한 시드 수 / 전체 실행 시드 수 N)
+#   R(s) = min_{e in cov(s)} rarity(e)   (시드 s가 커버한 엣지 중 가장 희귀한 값)
+# 전체 엣지 rarity 분포의 하위 CORNER_EDGE_RARE_TOP_PCT 분위값(tau) 이하인
+# 시드(R(s) <= tau)를 코너로 판정한다. 순위 기반이므로 함수빈도 분산이 0인
+# 실타겟(QuantLib)에서도 최소 1개가 보장된다.
+CORNER_EDGE_RARE_TOP_PCT = 0.01
+# 논문 테이블용 k 민감도 로그 포인트 (added-only, 판정에는 사용 안 함)
+CORNER_SENSITIVITY_PCTS = (0.01, 0.05, 0.15)
 
 # DOCKER_IMAGE 단일 진실 원천: backend.api.DOCKER_IMAGE (env override 포함).
 # 순환 import 방지용 fallback — api 부분 초기화 시점에는 동일 기본값 사용.
@@ -410,6 +419,8 @@ def _run_afl_showmap_per_seed(
 
     [최적화] 시드 파일들을 임시 디렉토리에 모아놓고 Docker 1회 실행으로 배치 처리합니다.
     개별 Docker 기동 없이 컨테이너 내부 스크립트로 반복 실행합니다.
+    [입력 전달] bulk -C(@@ 파일 모드)와 동일하게 seed를 argv 파일 인자로 전달하고
+    stdin 리다이렉트도 병행한다 (stdin 리더/file 리더 모두 실측 커버리지 확보).
     """
     if not seed_files:
         return {}
@@ -455,14 +466,18 @@ def _run_afl_showmap_per_seed(
 
     # 컨테이너 내부 배치 스크립트: 각 시드마다 afl-showmap 실행
     # Docker 1회 기동으로 컨테이너 내부에서 루프 실행
+    # [입력 전달] 파일 인자 + stdin 리다이렉트를 동시에 전달한다.
+    # bulk -C(@@ 파일 모드)와 동일한 전달 방식으로, stdin 전용 리더(test_target류)와
+    # 파일 인자 리더(LibFuzzer-드라이버/AFL persistent류, 예: QuantLib) 모두에서
+    # 입력별 실제 커버리지가 나오도록 한다. argv를 무시하는 타겟에는 무해하다.
     script = "#!/bin/sh\nset -e\n"
     for seed_name in seed_index.keys():
         seed_path = f"{c_tmp_seed_dir}/{seed_name}"
         map_path = f"{c_tmp_maps_dir}/{seed_name}.map"
-        # stdin 모드: cat seed | afl-showmap
+        # 파일 인자 모드 (+ stdin 폴백): cat seed | afl-showmap 대신 seed를 argv로도 전달
         script += (
             f"AFL_NO_UI=1 AFL_SKIP_CPUFREQ=1 AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1 "
-            f"afl-showmap -o {map_path} -- {abs_binary} < {seed_path} 2>/dev/null || true\n"
+            f"afl-showmap -o {map_path} -- {abs_binary} {seed_path} < {seed_path} 2>/dev/null || true\n"
         )
 
     script_path = os.path.join(native_prog_dir, ".showmap_batch.sh")
@@ -625,6 +640,60 @@ def _compute_exec_frequency_from_showmap(
         seed_freq[seed_path] = max(min_share, 0.0001)
 
     return seed_freq
+
+
+def _edge_rarity_from_per_seed(
+    per_seed_maps: Dict[str, Dict[str, int]],
+) -> Tuple[Dict[str, float], int]:
+    """
+    [기본 경로] 엣지 희소성 rarity(e) = hits(e)/N.
+    hits(e) = 엣지 e를 hit한 시드 수, N = 전체 실행 시드 수(total_execs).
+    반환: ({edge_id: rarity}, N). N<=0이면 ({}, 0).
+    """
+    total_execs = len(per_seed_maps)
+    if total_execs <= 0:
+        return {}, 0
+
+    edge_seed_count: Dict[str, int] = {}
+    for seed_path, edge_map in per_seed_maps.items():
+        for edge_id in edge_map:
+            edge_seed_count[edge_id] = edge_seed_count.get(edge_id, 0) + 1
+
+    edge_rarity = {eid: cnt / total_execs for eid, cnt in edge_seed_count.items()}
+    return edge_rarity, total_execs
+
+
+def _rare_edge_cutoff(edge_rarity: Dict[str, float], top_pct: float) -> float:
+    """
+    [기본 경로] 전체 엣지 rarity 분포의 하위 top_pct 분위값(tau).
+    순위 기반(rank = ceil(top_pct * E), 최소 1)이므로 E>=1이면 항상 실존
+    엣지의 rarity를 반환한다 — 분산 0 타겟에서도 코너가 최소 1개 보장되는 근거.
+    """
+    if not edge_rarity:
+        return 1.0
+    import math
+    ordered = sorted(edge_rarity.values())
+    rank = max(1, math.ceil(top_pct * len(ordered)))
+    return ordered[min(rank, len(ordered)) - 1]
+
+
+def _seed_rarest_edge(
+    seed_edge_map: Dict[str, int],
+    edge_rarity: Dict[str, float],
+) -> Any:
+    """
+    [기본 경로] 시드가 커버한 엣지 중 가장 희귀한 엣지 id.
+    동점 시 edge_id 오름차순으로 결정적 선택 (CornerCaseNode.code_location
+    주석용 — 스키마 변경 없이 `|rare_edge:<id>` suffix로 적재).
+    """
+    best = None
+    best_key = None
+    for eid in seed_edge_map:
+        key = (edge_rarity.get(eid, 1.0), str(eid))
+        if best_key is None or key < best_key:
+            best_key = key
+            best = eid
+    return best
 
 
 def _infer_function_from_edges(
@@ -795,8 +864,10 @@ def parse_afl_output(afl_out_dir: str, program_id: int, db: TraceDBManager) -> D
       2. [신규] afl-showmap -C 로 전체 누적 커버리지 수집 (Docker 1회)
       3. [신규] afl-showmap 배치로 시드별 커버리지 수집 (Docker 1회)
       4. [신규] exec_frequency = 실측 edge hit rate 기반 계산
-      5. DynamicTrace DB에 INSERT (실제 실행 경로 JSON 포함)
-      6. exec_frequency → 코너 케이스 분류 후 CornerCaseNode INSERT (T9)
+             (rarity(e)=hits(e)/N, R(s)=min rarity — 엣지 희소성 하위 1% 판정용)
+       5. DynamicTrace DB에 INSERT (실제 실행 경로 JSON 포함)
+       6. 엣지 희소성 하위 1% → 코너 케이스 분류 후 CornerCaseNode INSERT (T9)
+          (showmap 부재 시 기존 함수빈도 15% 폴백 유지)
 
     [최적화] 기존 N+1회 Docker → 3~4회 Docker 고정
     """
@@ -1051,7 +1122,13 @@ def parse_afl_output(afl_out_dir: str, program_id: int, db: TraceDBManager) -> D
         inserted.append((trace_id, source, idx, code_loc, fpath))
 
     # ── 6. exec_frequency 계산 → 코너 케이스 분류 (T9) ──────────────────────
-    # [신규] afl-showmap 실측값 우선 사용, 없으면 loc_hits 기반 폴백
+    # [기본 경로] showmap 엣지 희소성 하위 1% (CORNER_EDGE_RARE_TOP_PCT):
+    #   rarity(e) = hits(e)/N, R(s) = min_{e in cov(s)} rarity(e),
+    #   R(s) <= tau_1% 이면 코너 (tau_1% = 전체 엣지 rarity 분포의 하위 1% 분위값).
+    # [폴백/옵션] showmap 실측이 없으면 기존 함수빈도 경로
+    #   (seed_exec_freq/loc_hits + CORNER_CASE_THRESHOLD=0.15)를 그대로 사용한다
+    #   (합성 타겟 호환). 기존 API 응답 키는 유지하고, code_location 값에만
+    #   희귀 엣지 식별자(`|rare_edge:<id>`)를 추가한다 (added-only).
     loc_hits = {}
     for trace_id, source, idx, code_loc, fpath in inserted:
         loc_hits[code_loc] = loc_hits.get(code_loc, 0) + 1
@@ -1061,17 +1138,76 @@ def parse_afl_output(afl_out_dir: str, program_id: int, db: TraceDBManager) -> D
     denom_resolved = total_resolved_normal if total_resolved_normal > 0 else 1
     denom_unresolved = total_unresolved_normal if total_unresolved_normal > 0 else 1
 
+    # ── 6a. [기본 경로] 엣지 희소성 분포 + 분위 컷오프 ──────────────────────
+    use_edge_path = bool(per_seed_maps) and any(bool(m) for m in per_seed_maps.values())
+    edge_rarity: Dict[str, float] = {}
+    total_execs = 0
+    edge_cutoff = 1.0
+    seed_min_rarity: Dict[str, float] = {}
+    seed_rarest_edge: Dict[str, Any] = {}
+    if use_edge_path:
+        edge_rarity, total_execs = _edge_rarity_from_per_seed(per_seed_maps)
+        if not edge_rarity:
+            use_edge_path = False
+        else:
+            edge_cutoff = _rare_edge_cutoff(edge_rarity, CORNER_EDGE_RARE_TOP_PCT)
+            for seed_path, edge_map in per_seed_maps.items():
+                if not edge_map:
+                    continue
+                seed_min_rarity[seed_path] = min(
+                    edge_rarity.get(eid, 1.0) for eid in edge_map)
+                seed_rarest_edge[seed_path] = _seed_rarest_edge(edge_map, edge_rarity)
+            # k 민감도 로그 (논문 테이블용, added-only): 1%/5%/15% 각각의 코너 수.
+            # pinned crash/hang은 정의상 코너이므로 희소성 분포와 분리 집계한다
+            # ([분석 주의] 기존 버전은 corners에 pinned을 합산했음).
+            _n_pinned_total = sum(1 for _, s, _, _, _ in inserted
+                                  if s in ("afl_crash", "afl_hang"))
+            sens_counts = {}
+            for k in CORNER_SENSITIVITY_PCTS:
+                ck = _rare_edge_cutoff(edge_rarity, k)
+                n_k = sum(1 for _, s, _, _, fp in inserted
+                          if s == "afl_queue" and fp in seed_min_rarity
+                          and seed_min_rarity[fp] <= ck)
+                sens_counts[f"k={k * 100:.0f}%"] = {"cutoff": ck, "corners": n_k,
+                                                    "pinned": _n_pinned_total}
+            stats["corner_def"] = (  # added-only
+                f"edge_rarity_bottom_{CORNER_EDGE_RARE_TOP_PCT * 100:.0f}pct")
+            stats["edge_total"] = len(edge_rarity)  # added-only
+            stats["edge_rare_cutoff"] = edge_cutoff  # added-only
+            stats["corner_sensitivity"] = sens_counts  # added-only
+
     print(f"\n[Trace Diagnostics] Phase 6 Frequency Distribution:")
     print(f"  - Total inserted: {len(inserted)}")
     print(f"  - afl-showmap exec_freq available: {len(seed_exec_freq)} seeds")
     print(f"  - Resolved tree paths: {len(resolved_paths)}")
-    print(f"  - Corner case threshold: < {CORNER_CASE_THRESHOLD*100:.0f}%")
+    if use_edge_path:
+        print(f"  - [기본 경로] edge-rarity corners: E={len(edge_rarity)} execs={total_execs} "
+              f"tau_{CORNER_EDGE_RARE_TOP_PCT * 100:.0f}%={edge_cutoff:.6f}")
+        for klabel, kv in stats["corner_sensitivity"].items():
+            print(f"  - [민감도] {klabel}: cutoff={kv['cutoff']:.6f} corners={kv['corners']}")
+    else:
+        # [폴백/옵션] 기존 함수빈도 경로
+        print(f"  - [폴백] function-frequency corners: threshold < {CORNER_CASE_THRESHOLD*100:.0f}%")
 
     for trace_id, source, idx, code_loc, fpath in inserted:
+        is_corner = False
         if source in ("afl_crash", "afl_hang"):
             exec_freq = CRASH_EXEC_FREQ
+            is_corner = True
+        elif use_edge_path and fpath in seed_min_rarity:
+            # [기본 경로] 엣지 희소성 판정
+            exec_freq = seed_min_rarity[fpath]
+            if exec_freq < 0.0001:
+                exec_freq = 0.0001
+            if seed_min_rarity[fpath] <= edge_cutoff:
+                # [US-RCT] 경계 포함(<=): tau 동점 엣지 전원이 코너가 되므로 코너율이
+                # 1%를 초과할 수 있다. '최소 1개 보장' 설계와 동전의 양면 — 논문 표기 시 명시.
+                is_corner = True
+                rare_eid = seed_rarest_edge.get(fpath)
+                if rare_eid is not None:
+                    code_loc = f"{code_loc}|rare_edge:{rare_eid}"
         else:
-            # [신규] afl-showmap 실측값 우선
+            # [폴백/옵션] 기존 함수빈도 경로 (합성 타겟 호환) — 변경 없음
             if fpath in seed_exec_freq:
                 exec_freq = seed_exec_freq[fpath]
             elif code_loc == "afl_queue":
@@ -1082,7 +1218,10 @@ def parse_afl_output(afl_out_dir: str, program_id: int, db: TraceDBManager) -> D
             if exec_freq < 0.0001:
                 exec_freq = 0.0001
 
-        if exec_freq < CORNER_CASE_THRESHOLD:
+            if exec_freq < CORNER_CASE_THRESHOLD:
+                is_corner = True
+
+        if is_corner:
             try:
                 db.insert_corner_case(
                     trace_id=trace_id,

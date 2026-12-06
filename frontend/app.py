@@ -6,7 +6,8 @@ from fpdf import FPDF
 import pandas as pd
 from api_client import (
     upload_targets, compile_target, collect_traces, get_corner_cases, inject_mutation,
-    inject_all_mutations,
+    inject_all_mutations, validate_all_mutants, recompile_program, get_reachability,
+    build_seeker_suite, get_seeker_suite, build_seeker_coverage,
     upload_github_target, validate_mutant, blind_evaluate_mutant, get_trace_tree, wait_for_github_import,
     solve_smt, get_history, gemini_evaluate_mutant
 )
@@ -479,6 +480,26 @@ def main() -> None:
                 )
             
             st.markdown("---")
+            st.markdown("### 2b. Random Control Group (무작위 대조군)")
+            st.caption("코너 선택과 무관하게 (node, pattern) 쌍을 균일 무작위로 주입합니다. "
+                       "seed가 결과·task JSON에 기록되어 동일 조건 재현이 가능합니다.")
+            rc_k = st.number_input("시도 쌍 수 (random_k)", min_value=1, value=20, step=1, key="rc_k")
+            rc_seed = st.number_input("random_seed (0 = 자동 생성 후 결과에 기록)", min_value=0, value=0, step=1, key="rc_seed")
+            if st.button("Inject Random Control Group", help="무작위 대조군 주입 (is_control=1로 표시)"):
+                _pid2 = (st.session_state.get("analysis_result") or {}).get("program_id")
+                if not _pid2:
+                    st.warning("프로그램 ID를 찾을 수 없습니다. 파이프라인을 먼저 실행하십시오.")
+                else:
+                    with st.spinner("무작위 대조군 주입 중 (Docker 샌드박스)..."):
+                        try:
+                            _rs = int(rc_seed) if int(rc_seed) != 0 else None
+                            res_rc = inject_all_mutations(_pid2, mode="random", random_k=int(rc_k), random_seed=_rs, wait=True)
+                            st.success(f"대조군 주입 완료: frame={res_rc.get('sampling_frame', 'random-function')}, seed={res_rc.get('random_seed')}, "
+                                       f"성공 {len(res_rc.get('mutants', []))}/{len(res_rc.get('per_pattern', []))}. History 탭에서 🎲 표시를 확인하세요.")
+                        except Exception as e:
+                            st.error(f"대조군 주입 실패: {e}")
+
+            st.markdown("---")
             st.markdown("### 3. Verification Tools")
             gemini_api_key = st.text_input(
                 "Gemini API Key (manual evaluation only)",
@@ -513,6 +534,37 @@ def main() -> None:
                             if success_count > 0:
                                 st.success(f"{success_count}개 뮤턴트에 대한 블라인드 평가를 완료했습니다!")
                                 st.rerun()
+
+                # [US-RCT] 벌크 검증: 미검증 뮤턴트 전수(또는 seed 고정 표본) 일괄 검증.
+                # 개별 검증과 동일 판정식을 재사용하므로 선정 편향을 줄인다.
+                bulk_k = st.number_input("Bulk sample size (0 = all unvalidated)", min_value=0, value=0, step=1, key="bulk_k")
+                bulk_seed = st.number_input("Bulk sample seed", min_value=0, value=42, step=1, key="bulk_seed")
+                if st.button("Validate All Unvalidated (Bulk)", help="미검증 뮤턴트를 일괄 검증합니다. 표본 지정 시 seed가 결과에 기록됩니다."):
+                    _pid3 = (st.session_state.get("analysis_result") or {}).get("program_id")
+                    if not _pid3:
+                        st.warning("프로그램 ID를 찾을 수 없습니다. 파이프라인을 먼저 실행하십시오.")
+                    else:
+                        with st.spinner("Docker에서 벌크 검증 실행 중... (뮤턴트 수에 따라 수십 분 소요 가능)"):
+                            try:
+                                _sk = int(bulk_k) if int(bulk_k) > 0 else None
+                                bulk_res = validate_all_mutants(_pid3, sample_k=_sk, sample_seed=int(bulk_seed), wait=True, timeout=3600)
+                                st.success(f"벌크 검증 완료: {bulk_res.get('n_ok', 0)}/{bulk_res.get('n_total', 0)} "
+                                           f"(평균 생존율 {bulk_res.get('mean_survival_rate')}, gate 유효 {bulk_res.get('n_gate_95_valid')}건)")
+                                st.rerun()
+                            except Exception as e:
+                                st.error(f"벌크 검증 실패: {e}")
+                if st.button("Rebuild Binaries (harness-aware recompile)", help="원본+뮤턴트 바이너리를 현행 컴파일 로직으로 제자리 재빌드합니다 (libFuzzer 하네스는 stdin-shim 링크). 재빌드된 뮤턴트의 기존 검증값은 무효화됩니다."):
+                    _pid4 = (st.session_state.get("analysis_result") or {}).get("program_id")
+                    if not _pid4:
+                        st.warning("프로그램 ID를 찾을 수 없습니다. 파이프라인을 먼저 실행하십시오.")
+                    else:
+                        with st.spinner("Docker에서 바이너리 재빌드 중..."):
+                            try:
+                                rc_res = recompile_program(_pid4, wait=True, timeout=1800)
+                                st.success(f"재빌드 완료: {rc_res.get('n_ok', 0)}/{rc_res.get('n_total', 0)} 성공")
+                                st.rerun()
+                            except Exception as e:
+                                st.error(f"재빌드 실패: {e}")
 
             # 수정 포인트 2: Gemini API 로직 유지 및 데이터 병합 처리
             with col_gemini:
@@ -610,6 +662,89 @@ def main() -> None:
         st.markdown("### Injection History Dashboard")
         st.caption("데이터베이스에 저장된 이전 결함 주입 및 검증 이력을 확인합니다.")
 
+        # [US-RCT/B] 도달 여부 분리 집계 (추가 실행 없이 분석만).
+        # reached&survived=진짜 은닉(군 비교 지표), unreached=도달 불가 당연 생존.
+        with st.expander("Reached vs Survived (도달 여부 분리 집계)", expanded=False):
+            st.caption("검증 입력 집합과 동일한 AFL corpus 선택으로 재계산합니다 (Docker 실행 없음). "
+                       "task JSON의 input_hashes와 동등한 결과이며, 구버전 실행분도 재분석됩니다.")
+            _def_pid = (st.session_state.get("analysis_result") or {}).get("program_id") or 0
+            _rch_pid = st.number_input("program_id", min_value=1, value=int(_def_pid) if _def_pid else 1,
+                                       step=1, key="reach_pid")
+            if st.button("Compute Reachability Split", key="reach_btn"):
+                try:
+                    _rch = get_reachability(int(_rch_pid))
+                    _val = _rch.get("validation", {}) or {}
+                    st.caption(f"검증 입력: source={_val.get('input_source')} "
+                               f"N={_val.get('n_inputs')} (DB 매칭 {_val.get('n_known_inputs')}), "
+                               f"합집합 함수 { _val.get('n_union_funcs')}개, "
+                               f"검증된 뮤턴트 {_rch.get('n_validated')}개")
+                    _bkt = _rch.get("buckets", {}) or {}
+                    st.table(pd.DataFrame([{"reached_killed": _bkt.get("reached_killed", 0),
+                                            "reached_survived(진짜 은닉)": _bkt.get("reached_survived", 0),
+                                            "unreached(도달 불가)": _bkt.get("unreached", 0),
+                                            "unknown": _bkt.get("unknown", 0)}]))
+                    _bf = _rch.get("by_frame", {}) or {}
+                    if _bf:
+                        st.table(pd.DataFrame(
+                            [{"frame": _f,
+                              "reached_killed": _v.get("reached_killed", 0),
+                              "reached_survived": _v.get("reached_survived", 0),
+                              "unreached": _v.get("unreached", 0),
+                              "unknown": _v.get("unknown", 0)}
+                             for _f, _v in sorted(_bf.items())]))
+                    _pm = _rch.get("per_mutant", []) or []
+                    if _pm:
+                        st.dataframe(pd.DataFrame(_pm), use_container_width=True, hide_index=True)
+                    st.caption(_rch.get("note", ""))
+                except Exception as e:
+                    st.error(f"도달 집계 실패: {e}")
+
+        # [US-INTUIT] Seeker 스위트 (찾는 쪽 입력 분포 명세 + 커버리지 요약).
+        # 코너 정의의 일부이므로 History에 함께 기록/표시한다.
+        with st.expander("Seeker Suite (찾는 쪽 입력 분포)", expanded=False):
+            st.caption("seeker_<id>/ = repo 수확물 + 고정 스모크. "
+                       "이 스위트가 안 밟는 줄이 직관 코너의 정의다.")
+            _def_pid = (st.session_state.get("analysis_result") or {}).get("program_id") or 0
+            _sk_pid = st.number_input("program_id", min_value=1, value=int(_def_pid) if _def_pid else 1,
+                                      step=1, key="seeker_pid")
+            _sk_col1, _sk_col2 = st.columns(2)
+            with _sk_col1:
+                if st.button("Materialize Seeker", key="seeker_build_btn"):
+                    try:
+                        _sk = build_seeker_suite(int(_sk_pid))
+                        st.success(f"seeker 구체화: repo={_sk.get('manifest', {}).get('sources', {}).get('repo', '?')}, "
+                                   f"smoke={_sk.get('manifest', {}).get('sources', {}).get('smoke', '?')}, "
+                                   f"feeding={_sk.get('manifest', {}).get('feeding', '?')}")
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"seeker 구체화 실패: {e}")
+            with _sk_col2:
+                if st.button("Coverage Map", key="seeker_cov_btn"):
+                    try:
+                        _cov = build_seeker_coverage(int(_sk_pid), wait=True, timeout=1800)
+                        st.success(f"커버리지: 입력 {_cov.get('n_inputs', '?')}개, "
+                                   f"합집합 {_cov.get('union_lines', '?')}줄")
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"커버리지 수집 실패: {e}")
+            try:
+                _skr = get_seeker_suite(int(_sk_pid))
+                _man = _skr.get("manifest", {}) or {}
+                st.caption(f"seeker dir: `{_man.get('dir', '')}` | feeding={_man.get('feeding', '?')} | "
+                           f"repo={(_man.get('sources', {}) or {}).get('repo', 0)}, "
+                           f"smoke={(_man.get('sources', {}) or {}).get('smoke', 0)}")
+                _covs = _skr.get("coverage")
+                if _covs:
+                    _top = _covs.get("top_uncovered", []) or []
+                    st.caption(f"합집합 {_covs.get('union_lines', '?')}/{_covs.get('exec_lines', '?')}줄 "
+                               f"(feed={_covs.get('feed_mode', '?')})")
+                    if _top:
+                        st.table(pd.DataFrame(_top))
+                else:
+                    st.info("커버리지 없음 — Coverage Map을 실행하세요.")
+            except Exception as e:
+                st.info(f"seeker 없음: {e} — Materialize Seeker를 먼저 실행하세요.")
+
         try:
             db_records = get_history()
         except Exception as e:
@@ -661,6 +796,11 @@ def main() -> None:
                 selected_record = db_records[selected_idx]
 
                 st.markdown(f"#### 세부 분석 결과: `{selected_record.get('file', 'Unknown')}`")
+                if selected_record.get("is_control"):
+                    _frame = selected_record.get("sampling_frame") or "random-corner"
+                    st.caption(f"🎲 CONTROL (무작위 대조군, frame={_frame} — 코너 선택과 무관하게 주입)")
+                if selected_record.get("injected_func"):
+                    st.caption(f"주입 함수: `{selected_record.get('injected_func')}`")
 
                 col1, col2, col3 = st.columns(3)
                 with col1:
