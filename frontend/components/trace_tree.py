@@ -1,3 +1,4 @@
+import html
 import streamlit as st
 import pandas as pd
 from streamlit_echarts import st_echarts
@@ -70,10 +71,12 @@ def _process_node(node: dict, max_hits: int) -> dict:
     # 툴팁 내용 구성 (코너케이스일 경우 코드 포함)
     name = node.get("name", "node")
     snippet = node.get("code_snippet", "")
-    tooltip_text = f"<b>Location:</b> {name}<br/><b>Hits:</b> {hits}"
+    corner_count = node.get("corner_count", 0)
+    tooltip_text = f"<b>Location:</b> {html.escape(str(name))}<br/><b>Hits:</b> {hits}"
+    if corner_count:
+        tooltip_text += f"<br/><b>Corner cases:</b> {corner_count}"
     if snippet:
-        # HTML 엔티티 처리 및 줄바꿈 적용
-        safe_snippet = snippet.replace("\n", "<br/>").replace(" ", "&nbsp;")
+        safe_snippet = html.escape(snippet).replace("\n", "<br/>").replace(" ", "&nbsp;")
         tooltip_text += f"<br/><hr/><b>Code Trace:</b><br/><code style='font-family:monospace; font-size:11px; word-break:break-all; white-space:pre-wrap;'>{safe_snippet}</code>"
 
     # 코너케이스 관련 경로(본인 또는 후손이 코너케이스이거나 최상위 Main 노드)는 펼침
@@ -81,20 +84,24 @@ def _process_node(node: dict, max_hits: int) -> dict:
 
     # ECharts 그래프 노드 상의 라벨용으로 이름 축소 (겹침 원천 방지)
     display_name = _simplify_function_name(name)
+    if corner_count and corner_count > 1:
+        display_name = f"{display_name} (x{corner_count})"
+
+    is_leaf = not node.get("children")
 
     processed = {
         "name": display_name,
         "value": hits,
         "collapsed": not has_cc, # 코너케이스가 있으면 펼치고(collapsed=False), 없으면 접음(collapsed=True)
         "itemStyle": {"color": color, "borderColor": color},
-        "label": {"show": True, "color": "#333"},
+        "label": {"show": True, "color": "#333", "fontSize": 11 if is_leaf else 10},
         "tooltip": {"formatter": tooltip_text},
         "children": [_process_node(c, max_hits) for c in node.get("children", [])]
     }
     return processed
 
 
-def render_trace_tree_and_table(tree_data=None, cc_data=None, total_traces=0, execs_done=0):
+def render_trace_tree_and_table(tree_data=None, cc_data=None, total_traces=0, execs_done=0, fuzz_seconds=None):
     """
     [T13] 전체 실행 경로를 트리맵으로 시각화.
     - 자주 방문한 곳: 파란색 그라데이션
@@ -144,24 +151,27 @@ def render_trace_tree_and_table(tree_data=None, cc_data=None, total_traces=0, ex
                 "symbolSize": 18,
                 "orient": "LR", # Left to Right
                 "label": {
-                    "show": False,
+                    "show": True,
                     "position": "left",
                     "align": "right",
                     "verticalAlign": "middle",
-                    "fontSize": 11
+                    "fontSize": 10,
+                    "color": "#333"
                 },
                 "leaves": {
                     "label": {
                         "show": True,
                         "position": "right",
-                        "align": "left"
+                        "align": "left",
+                        "fontSize": 11,
+                        "color": "#333"
                     }
                 },
                 "labelLayout": {
                     "hideOverlap": True
                 },
                 "expandAndCollapse": True,
-                "initialTreeDepth": -1,
+                "initialTreeDepth": 3,
                 "lineStyle": {"width": 2, "curveness": 0.5}
             }
         ]
@@ -183,7 +193,13 @@ def render_trace_tree_and_table(tree_data=None, cc_data=None, total_traces=0, ex
         df_corner_cases = pd.DataFrame(df_rows)
         st.dataframe(df_corner_cases, width="stretch", hide_index=True)
 
-    st.info(
-        f"분석 결과: 60초 동안 총 **{execs_formatted}번**의 실행을 통해 "
-        f"**{total_traces}**개의 경로를 탐색했습니다."
-    )
+    if fuzz_seconds is not None:
+        st.info(
+            f"분석 결과: {fuzz_seconds}초 동안 총 **{execs_formatted}번**의 실행을 통해 "
+            f"**{total_traces}**개의 경로를 탐색했습니다."
+        )
+    else:
+        st.info(
+            f"분석 결과: 총 **{execs_formatted}번**의 실행을 통해 "
+            f"**{total_traces}**개의 경로를 탐색했습니다."
+        )

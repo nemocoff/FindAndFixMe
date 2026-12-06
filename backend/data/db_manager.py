@@ -127,7 +127,7 @@ class TraceDBManager:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     program_id INTEGER NOT NULL,
                     node_id INTEGER,
-                    injected_pattern_id INTEGER CHECK(injected_pattern_id BETWEEN 1 AND 6),
+                    injected_pattern_id INTEGER CHECK(injected_pattern_id >= 1),
                     mutated_code TEXT NOT NULL,
                     mutant_binary_path TEXT,
                     survival_rate REAL,
@@ -141,6 +141,37 @@ class TraceDBManager:
                     FOREIGN KEY(node_id) REFERENCES CornerCaseNode(id)
                 )
             ''')
+
+            # migration: injected_pattern_id CHECK 제약조건 범위 확장 (1~6 -> >= 1)
+            try:
+                schema_row = cursor.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='MutantRecord'").fetchone()
+                if schema_row is None or schema_row[0] is None:
+                    pass
+                elif "BETWEEN 1 AND 6" in schema_row[0]:
+                    cursor.execute("""
+                        CREATE TABLE MutantRecord_migrated (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            program_id INTEGER NOT NULL,
+                            node_id INTEGER,
+                            injected_pattern_id INTEGER CHECK(injected_pattern_id >= 1),
+                            mutated_code TEXT NOT NULL,
+                            mutant_binary_path TEXT,
+                            survival_rate REAL,
+                            llm_score REAL,
+                            llm_rationale TEXT,
+                            total_execs INTEGER,
+                            validated_at TIMESTAMP,
+                            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                            injected_pattern_name TEXT,
+                            FOREIGN KEY(program_id) REFERENCES TargetProgram(id),
+                            FOREIGN KEY(node_id) REFERENCES CornerCaseNode(id)
+                        )
+                    """)
+                    cursor.execute("INSERT INTO MutantRecord_migrated SELECT * FROM MutantRecord")
+                    cursor.execute("DROP TABLE MutantRecord")
+                    cursor.execute("ALTER TABLE MutantRecord_migrated RENAME TO MutantRecord")
+            except Exception as e:
+                print(f"[DB Migration Error - MutantRecord CHECK] {e}")
 
             # migration: total_execs 컬럼 추가
             try:
@@ -157,6 +188,34 @@ class TraceDBManager:
                 cursor.execute("ALTER TABLE MutantRecord ADD COLUMN injected_pattern_name TEXT")
             except Exception:
                 pass
+            # migration: output_div_rate 컬럼 추가 (stdout-only 분기율)
+            try:
+                cursor.execute("ALTER TABLE MutantRecord ADD COLUMN output_div_rate REAL")
+            except Exception:
+                pass
+            # migration: blind evaluation 컬럼 추가 (오염 없는 fresh-seed 블라인드 트랙)
+            # 기존 행은 NULL 유지 → 구 validate 행과 호환 (history 렌더 시 .get 가드).
+            for _blind_ddl in (
+                "ALTER TABLE MutantRecord ADD COLUMN blind_survival REAL",
+                "ALTER TABLE MutantRecord ADD COLUMN blind_diverged INTEGER",
+                "ALTER TABLE MutantRecord ADD COLUMN blind_found INTEGER",
+                "ALTER TABLE MutantRecord ADD COLUMN blind_ttfc REAL",
+                "ALTER TABLE MutantRecord ADD COLUMN blind_seed_hash TEXT",
+            ):
+                try:
+                    cursor.execute(_blind_ddl)
+                except Exception:
+                    pass
+
+            # migration: ASan lens columns for blind evaluation Phase 1b (second observation channel)
+            for _asan_ddl in (
+                "ALTER TABLE MutantRecord ADD COLUMN asan_diverged INTEGER",
+                "ALTER TABLE MutantRecord ADD COLUMN asan_finding TEXT",
+            ):
+                try:
+                    cursor.execute(_asan_ddl)
+                except Exception:
+                    pass
 
             # 6. DependencyCache (빌드 바이너리 캐시 트래커)
             cursor.execute('''
@@ -203,7 +262,7 @@ class TraceDBManager:
     # ─────────────────────────────────────────────
     def insert_corner_case(self, trace_id: int, node_type: str,
                            exec_frequency: float, code_location: str = "") -> int:
-        """exec_frequency < 0.01 조건은 DB CHECK 제약이 1차 방어선."""
+        """CornerCaseNode에 코너 케이스 INSERT. (CHECK 제약 없음 — 호출자에서 exec_frequency 검증 필요)."""
         with get_db_connection(self.db_path) as conn:
             cursor = conn.cursor()
             cursor.execute(
@@ -222,7 +281,7 @@ class TraceDBManager:
                       injected_pattern_name: str = "") -> int:
         """
         Integrity Rule 1: original == mutated 이면 ValueError.
-        Integrity Rule 2: pattern_id 1~6 범위는 DB CHECK가 강제.
+        Integrity Rule 2: pattern_id >=1 (registry 1~14) 범위는 DB CHECK가 강제.
         """
         if original_code.strip() == mutated_code.strip():
             raise ValueError("Integrity Rule 1 Failed: mutated_code is identical to original_code.")
@@ -241,13 +300,52 @@ class TraceDBManager:
     def update_mutant_validation(self, mutant_id: int, survival_rate: float,
                                  llm_score: Optional[float],
                                  llm_rationale: Optional[str],
-                                 total_execs: Optional[int] = None) -> None:
+                                 total_execs: Optional[int] = None,
+                                 output_div_rate: Optional[float] = None) -> None:
         with get_db_connection(self.db_path) as conn:
+            try:
+                conn.execute("ALTER TABLE MutantRecord ADD COLUMN output_div_rate REAL")
+            except Exception:
+                pass
             conn.execute(
                 """UPDATE MutantRecord
-                   SET survival_rate=?, llm_score=?, llm_rationale=?, total_execs=?, validated_at=CURRENT_TIMESTAMP
+                   SET survival_rate=?, llm_score=?, llm_rationale=?, total_execs=?,
+                       output_div_rate=?, validated_at=CURRENT_TIMESTAMP
                    WHERE id=?""",
-                (survival_rate, llm_score, llm_rationale, total_execs, mutant_id)
+                (survival_rate, llm_score, llm_rationale, total_execs, output_div_rate, mutant_id)
+            )
+            conn.commit()
+
+    def update_mutant_blind(self, mutant_id: int, blind_survival: float,
+                            blind_diverged: int, blind_found: int,
+                            blind_ttfc: Optional[float],
+                            blind_seed_hash: str,
+                            asan_diverged: int = 0,
+                            asan_finding: str = "none") -> None:
+        """블라인드 평가 결과Persist. blind_found는 0/1."""
+        with get_db_connection(self.db_path) as conn:
+            for _ddl in (
+                "ALTER TABLE MutantRecord ADD COLUMN blind_survival REAL",
+                "ALTER TABLE MutantRecord ADD COLUMN blind_diverged INTEGER",
+                "ALTER TABLE MutantRecord ADD COLUMN blind_found INTEGER",
+                "ALTER TABLE MutantRecord ADD COLUMN blind_ttfc REAL",
+                "ALTER TABLE MutantRecord ADD COLUMN blind_seed_hash TEXT",
+                "ALTER TABLE MutantRecord ADD COLUMN asan_diverged INTEGER",
+                "ALTER TABLE MutantRecord ADD COLUMN asan_finding TEXT",
+            ):
+                try:
+                    conn.execute(_ddl)
+                except Exception:
+                    pass
+            conn.execute(
+                """UPDATE MutantRecord
+                   SET blind_survival=?, blind_diverged=?, blind_found=?,
+                       blind_ttfc=?, blind_seed_hash=?,
+                       asan_diverged=?, asan_finding=?,
+                       validated_at=CURRENT_TIMESTAMP
+                   WHERE id=?""",
+                (blind_survival, blind_diverged, blind_found, blind_ttfc, blind_seed_hash,
+                 asan_diverged, asan_finding, mutant_id)
             )
             conn.commit()
 
@@ -306,6 +404,14 @@ class TraceDBManager:
                     m.validated_at,
                     m.created_at,
                     m.injected_pattern_name,
+                    m.output_div_rate,
+                    m.blind_survival,
+                    m.blind_diverged,
+                    m.blind_found,
+                    m.blind_ttfc,
+                    m.blind_seed_hash,
+                    m.asan_diverged,
+                    m.asan_finding,
                     t.file_path,
                     t.original_code,
                     t.source_file_path,

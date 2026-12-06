@@ -19,10 +19,6 @@ include_directories(${CLANG_INCLUDE_DIRS})
 # Add definitions
 add_definitions(${LLVM_DEFINITIONS})
 
-# Find Z3
-find_package(Z3 REQUIRED)
-include_directories(${Z3_INCLUDE_DIRS})
-
 # Set up the executable
 add_executable(MutationEngine MutationEngine.cpp)
 
@@ -31,5 +27,4 @@ target_link_libraries(MutationEngine
     PRIVATE
     clang-cpp
     LLVM
-    ${Z3_LIBRARIES}
 )

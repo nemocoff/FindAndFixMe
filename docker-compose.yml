@@ -1,5 +1,3 @@
-version: "3.8"
-
 services:
   # FastAPI 백엔드 서버
   backend:
@@ -7,7 +5,7 @@ services:
     working_dir: /app
     volumes:
       - .:/app
-      - afl_outputs:/app/afl_output
+      - ./afl_output:/app/afl_output
       - /var/run/docker.sock:/var/run/docker.sock  # DooD: Host Docker socket sharing
     ports:
       - "8000:8000"
@@ -17,9 +15,15 @@ services:
       - MUTATION_ENGINE_BIN=/app/core/build/MutationEngine
     command: >
       sh -c "apt-get update -q &&
-             apt-get install -y docker-cli -q &&
+             apt-get install -y docker-cli curl -q &&
              pip install -r requirements.txt -q &&
              uvicorn backend.api:app --host 0.0.0.0 --port 8000 --reload"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8000/docs || wget -qO- http://localhost:8000/docs"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
     depends_on:
       - sandbox
 
@@ -31,10 +35,7 @@ services:
     privileged: true                   # AFL++ 커널 자원 접근 필요
     volumes:
       - ./temp_targets:/sandbox/targets:ro
-      - afl_outputs:/sandbox/outputs
+      - ./afl_output:/sandbox/outputs
       - ./core/build:/sandbox/binaries:ro
     stdin_open: true
     tty: true
-
-volumes:
-  afl_outputs:
