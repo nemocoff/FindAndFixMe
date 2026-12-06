@@ -77,10 +77,18 @@ def inject_mutation(node_id, pattern_id, wait=False):
         return wait_for_task(res_json["task_id"], timeout=180)
     return res_json
 
-def inject_all_mutations(program_id, node_ids=None, wait=False):
-    payload = {"program_id": program_id}
+def inject_all_mutations(program_id, node_ids=None, wait=False, mode="corner", random_k=20, random_seed=None, func_allowlist=None, frame_label=None, pid_allowlist=None):
+    payload = {"program_id": program_id, "mode": mode, "random_k": random_k}
     if node_ids is not None:
         payload["node_ids"] = node_ids
+    if random_seed is not None:
+        payload["random_seed"] = random_seed
+    if func_allowlist is not None:
+        payload["func_allowlist"] = func_allowlist
+    if frame_label is not None:
+        payload["frame_label"] = frame_label
+    if pid_allowlist is not None:
+        payload["pid_allowlist"] = pid_allowlist
     res_json = _make_request("POST", f"{API_BASE_URL}/mutations/inject-all", json=payload)
     # 20 patterns x up to 3 nodes: allow generous timeout (20 x 180s worst-case
     # is too long to block on; poll up to 1800s when wait=True).
@@ -96,6 +104,85 @@ def validate_mutant(mutant_id, api_key=None, wait=False):
     res_json = _make_request("POST", f"{API_BASE_URL}/mutations/{mutant_id}/validate", api_key=api_key)
     if wait and res_json.get("task_id"):
         return wait_for_task(res_json["task_id"], timeout=120)
+    return res_json
+
+def validate_all_mutants(program_id, mutant_ids=None, sample_k=None, sample_seed=42, only_unvalidated=True, wait=False, timeout=1800):
+    """[US-RCT] 프로그램 단위 벌크 검증. 개별 검증과 동일 판정식을 재사용한다."""
+    payload = {"program_id": program_id, "only_unvalidated": only_unvalidated, "sample_seed": sample_seed}
+    if mutant_ids is not None:
+        payload["mutant_ids"] = mutant_ids
+    if sample_k is not None:
+        payload["sample_k"] = sample_k
+    res_json = _make_request("POST", f"{API_BASE_URL}/mutations/validate-all", json=payload)
+    if wait and res_json.get("task_id"):
+        return wait_for_task(res_json["task_id"], timeout=timeout, interval=5)
+    return res_json
+
+def recompile_program(program_id, wait=False, timeout=1800):
+    """[US-HARNESS] 원본+뮤턴트 바이너리 제자리 재컴파일 (stdin-shim 등 현행 로직 적용)."""
+    res_json = _make_request("POST", f"{API_BASE_URL}/target/{program_id}/recompile")
+    if wait and res_json.get("task_id"):
+        return wait_for_task(res_json["task_id"], timeout=timeout, interval=5)
+    return res_json
+
+def get_reachability(program_id):
+    """[US-RCT/B] 도달 여부 분리 집계 (읽기 전용, Docker 실행 없음)."""
+    return _make_request("GET", f"{API_BASE_URL}/mutations/reachability",
+                         params={"program_id": program_id})
+
+def get_hidden_gate(program_id):
+    """[US-HIDE] blind+ASan gate 판정 조회 (읽기 전용, Docker 실행 없음)."""
+    return _make_request("GET", f"{API_BASE_URL}/mutations/hidden-gate",
+                         params={"program_id": program_id})
+
+def get_rct_compare(program_id, frame_a="corner", frame_b="uncovered-function", min_total_execs=100, balanced=False, balance_seed=42, require_finder_source=False):
+    """[US-HIDE] pid-통제 은닉성 RCT 비교 조회 (읽기 전용)."""
+    return _make_request("GET", f"{API_BASE_URL}/mutations/rct-compare",
+                         params={"program_id": program_id, "frame_a": frame_a,
+                                 "frame_b": frame_b, "min_total_execs": min_total_execs,
+                                 "balanced": balanced, "balance_seed": balance_seed,
+                                 "require_finder_source": require_finder_source})
+
+def get_rct_fill_plan(program_id, target_per_cell=8, min_total_execs=100):
+    """[US-HIDE] 전향 균형주입 결손 플랜 조회 (읽기 전용)."""
+    return _make_request("GET", f"{API_BASE_URL}/mutations/rct-fill-plan",
+                         params={"program_id": program_id, "target_per_cell": target_per_cell,
+                                 "min_total_execs": min_total_execs})
+
+def seeker_kill_all_mutants(program_id, mutant_ids=None, tag="auto6", wait=False, timeout=1800):
+    """[US-HIDE] seeker 스위트 직접 kill 벌크 측정 (H0 실측용)."""
+    payload = {"program_id": program_id, "tag": tag}
+    if mutant_ids is not None:
+        payload["mutant_ids"] = mutant_ids
+    res_json = _make_request("POST", f"{API_BASE_URL}/mutations/seeker-kill-all", json=payload)
+    if wait and res_json.get("task_id"):
+        return wait_for_task(res_json["task_id"], timeout=timeout, interval=10)
+    return res_json
+
+def asan_all_mutants(program_id, mutant_ids=None, only_unvalidated_asan=True, wait=False, timeout=3600):
+    """[US-ANL] 벌크 ASan differential (oracle 강화용, 퍼징 없음)."""
+    payload = {"program_id": program_id, "only_unvalidated_asan": only_unvalidated_asan}
+    if mutant_ids is not None:
+        payload["mutant_ids"] = mutant_ids
+    res_json = _make_request("POST", f"{API_BASE_URL}/mutations/asan-all", json=payload)
+    if wait and res_json.get("task_id"):
+        return wait_for_task(res_json["task_id"], timeout=timeout, interval=10)
+    return res_json
+
+def build_seeker_suite(program_id):
+    """[US-INTUIT] seeker_<id>/ 구체화 (repo 수확물 + 고정 스모크)."""
+    return _make_request("POST", f"{API_BASE_URL}/target/{program_id}/seeker")
+
+def get_seeker_suite(program_id):
+    """[US-INTUIT] seeker 명세 + 최신 커버리지 요약."""
+    return _make_request("GET", f"{API_BASE_URL}/target/{program_id}/seeker")
+
+def build_seeker_coverage(program_id, tag="seeker", feed_mode="stdin", wait=False, timeout=1800):
+    """[US-INTUIT] seeker 커버리지 수집 (Docker 빌드+실행)."""
+    res_json = _make_request("POST", f"{API_BASE_URL}/target/{program_id}/seeker/coverage",
+                             json={"tag": tag, "feed_mode": feed_mode})
+    if wait and res_json.get("task_id"):
+        return wait_for_task(res_json["task_id"], timeout=timeout, interval=10)
     return res_json
 
 def blind_evaluate_mutant(mutant_id, fuzz_seconds=60, seed_count=100, seed_mode="random", wait=False):

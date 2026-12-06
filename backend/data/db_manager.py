@@ -9,20 +9,51 @@ from typing import Optional, List, Dict, Any
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 DB_PATH = os.path.join(BASE_DIR, "trace_data.sqlite")
 
+
+def _resolve_db_path(explicit: "str | None" = None) -> str:
+    """[2026-12-06 WSL-native DB] SQLite on bind-mount(WAL+virtiofs) 간헐 유실 회피.
+
+    FAF_DB_PATH가 지정되면 그 파일을 정본으로 쓴다 (WSL 네이티브 ext4 권장).
+    미지정이면 기존 DB_PATH(프로젝트 루트 trace_data.sqlite) 그대로 — 기존 동작 불변.
+    """
+    if explicit:
+        return explicit
+    try:
+        _env = os.environ.get("FAF_DB_PATH")
+    except Exception:
+        _env = None
+    return _env or DB_PATH
+
 # ─────────────────────────────────────────────
 # [T5] Thread-local connection pool + WAL mode
 # ─────────────────────────────────────────────
+def _sanitize_db_text(value) -> str:
+    """DB TEXT 컬럼용 정화: lone surrogate 등 비-UTF8 시퀀스를 U+FFFD로 치환.
+
+    엔진 출력·원본 파일에 섞인 비-UTF8 바이트가 SELECT 시
+    'Could not decode to UTF-8'로 history API 전체를 500으로 만들던 문제를
+    쓰기 시점에 원천 차단한다. 파일 읽기 측의 errors=replace/ignore와 같은 방침.
+    """
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        value = str(value)
+    return value.encode("utf-8", errors="replace").decode("utf-8", errors="replace")
+
+
 _thread_local = threading.local()
 
 
 @contextmanager
-def get_db_connection(db_path: str = DB_PATH):
+def get_db_connection(db_path: str = None):
     """
     [T5] 커넥션 풀링: 스레드별 커넥션을 재사용하여 연결 오버헤드 제거.
     WAL 모드 활성화로 동시 읽기/쓰기 처리량 향상.
     """
     if not hasattr(_thread_local, "conns"):
         _thread_local.conns = {}
+
+    db_path = _resolve_db_path(db_path)
 
     conn = _thread_local.conns.get(db_path)
     is_new = conn is None
@@ -59,8 +90,8 @@ class TraceDBManager:
     [T7] 트레이스/코너케이스/뮤턴트 INSERT + 무결성 예외 처리 포함.
     """
 
-    def __init__(self, db_path: str = DB_PATH) -> None:
-        self.db_path = db_path
+    def __init__(self, db_path: str = None) -> None:
+        self.db_path = _resolve_db_path(db_path)
         self.init_db()
 
     def init_db(self) -> None:
@@ -217,6 +248,48 @@ class TraceDBManager:
                 except Exception:
                     pass
 
+            # migration: is_control flag (random-baseline mutants, [US-RCT])
+            # 0=corner-guided (default), 1=random control. 집계/히스토리에서 분리 비교용.
+            try:
+                cursor.execute("ALTER TABLE MutantRecord ADD COLUMN is_control INTEGER DEFAULT 0")
+            except Exception:
+                pass
+            # migration: sampling_frame (무작위 대조군의 샘플링 프레임 기록, [US-RCT]).
+            # 'random-function' = 전체 트레이스 함수 중 균일 무작위 (현행).
+            # 'random-corner' = 구버전 코너-풀 무작위 (하위 호환 표기).
+            # NULL = corner-guided (기본값).
+            try:
+                cursor.execute("ALTER TABLE MutantRecord ADD COLUMN sampling_frame TEXT")
+            except Exception:
+                pass
+            # migration: GitHub import commit SHA pinning (재현성, [US-RCT])
+            try:
+                cursor.execute("ALTER TABLE TargetProgram ADD COLUMN commit_sha TEXT")
+            except Exception:
+                pass
+            # migration: injected func (도달 여부 분리 집계용, [US-RCT/B]).
+            # random 대조군은 anchor node 함수와 실제 주입 함수가 다르므로
+            # 주입 시점에 실제 주입 함수명을 기록한다. corner군은
+            # _perform_injection의 injected site에서 유도된다.
+            try:
+                cursor.execute("ALTER TABLE MutantRecord ADD COLUMN injected_func TEXT")
+            except Exception:
+                pass
+            # migration: 검증 입력 출처 태깅 ([US-HIDE] AFL-queue 재사용 영구 차단).
+            # survival_rate/asasan_diverged가 어떤 분포에서 측정됐는지 기록한다.
+            # 'finder:...' = 찾는 쪽 분포(신규, 정본). NULL = 레거시 AFL-queue 기반.
+            # NULL을 AFL로 단정하지 않는다: 측정 당시 input_source 기록이 없어
+            # 출처 불명이므로 'legacy-unknown'으로 표기하고, 증명용 집계에서는
+            # require_finder_source=True로 제외한다.
+            for _src_ddl in (
+                "ALTER TABLE MutantRecord ADD COLUMN validation_input_source TEXT",
+                "ALTER TABLE MutantRecord ADD COLUMN asan_input_source TEXT",
+            ):
+                try:
+                    cursor.execute(_src_ddl)
+                except Exception:
+                    pass
+
             # 6. DependencyCache (빌드 바이너리 캐시 트래커)
             cursor.execute('''
                 CREATE TABLE IF NOT EXISTS DependencyCache (
@@ -285,6 +358,8 @@ class TraceDBManager:
         """
         if original_code.strip() == mutated_code.strip():
             raise ValueError("Integrity Rule 1 Failed: mutated_code is identical to original_code.")
+        original_code = _sanitize_db_text(original_code)
+        mutated_code = _sanitize_db_text(mutated_code)
         with get_db_connection(self.db_path) as conn:
             cursor = conn.cursor()
             cursor.execute(
@@ -301,19 +376,35 @@ class TraceDBManager:
                                  llm_score: Optional[float],
                                  llm_rationale: Optional[str],
                                  total_execs: Optional[int] = None,
-                                 output_div_rate: Optional[float] = None) -> None:
+                                 output_div_rate: Optional[float] = None,
+                                 validation_input_source: Optional[str] = None) -> None:
         with get_db_connection(self.db_path) as conn:
             try:
                 conn.execute("ALTER TABLE MutantRecord ADD COLUMN output_div_rate REAL")
             except Exception:
                 pass
-            conn.execute(
-                """UPDATE MutantRecord
-                   SET survival_rate=?, llm_score=?, llm_rationale=?, total_execs=?,
-                       output_div_rate=?, validated_at=CURRENT_TIMESTAMP
-                   WHERE id=?""",
-                (survival_rate, llm_score, llm_rationale, total_execs, output_div_rate, mutant_id)
-            )
+            try:
+                conn.execute("ALTER TABLE MutantRecord ADD COLUMN validation_input_source TEXT")
+            except Exception:
+                pass
+            if validation_input_source is None:
+                conn.execute(
+                    """UPDATE MutantRecord
+                       SET survival_rate=?, llm_score=?, llm_rationale=?, total_execs=?,
+                           output_div_rate=?, validated_at=CURRENT_TIMESTAMP
+                       WHERE id=?""",
+                    (survival_rate, llm_score, llm_rationale, total_execs, output_div_rate, mutant_id)
+                )
+            else:
+                conn.execute(
+                    """UPDATE MutantRecord
+                       SET survival_rate=?, llm_score=?, llm_rationale=?, total_execs=?,
+                           output_div_rate=?, validation_input_source=?,
+                           validated_at=CURRENT_TIMESTAMP
+                       WHERE id=?""",
+                    (survival_rate, llm_score, llm_rationale, total_execs, output_div_rate,
+                     validation_input_source, mutant_id)
+                )
             conn.commit()
 
     def update_mutant_blind(self, mutant_id: int, blind_survival: float,
@@ -390,13 +481,12 @@ class TraceDBManager:
     def get_mutant_history(self) -> List[Dict[str, Any]]:
         """[US-09] DB에 누적된 결함 주입 기록 및 검증 이력을 조회"""
         with get_db_connection(self.db_path) as conn:
-            query = """
-                SELECT 
+            _base_cols = """
                     m.id as mutant_id,
                     m.program_id,
                     m.node_id,
                     m.injected_pattern_id,
-                    m.mutated_code,
+                    CAST(m.mutated_code AS BLOB) as mutated_code,
                     m.survival_rate,
                     m.llm_score,
                     m.llm_rationale,
@@ -412,20 +502,55 @@ class TraceDBManager:
                     m.blind_seed_hash,
                     m.asan_diverged,
                     m.asan_finding,
+                    m.is_control,
+                    m.sampling_frame,
+                    m.injected_func,
                     t.file_path,
-                    t.original_code,
+                    CAST(t.original_code AS BLOB) as original_code,
                     t.source_file_path,
+                    t.commit_sha,
                     c.code_location,
                     s.constraint_expr,
                     s.trigger_input
-                FROM MutantRecord m
-                JOIN TargetProgram t ON m.program_id = t.id
-                LEFT JOIN CornerCaseNode c ON m.node_id = c.id
-                LEFT JOIN SMTConstraint s ON m.node_id = s.node_id
-                ORDER BY m.id DESC
             """
-            rows = conn.execute(query).fetchall()
-            return [dict(row) for row in rows]
+            try:
+                query = f"""
+                    SELECT {_base_cols},
+                        m.validation_input_source,
+                        m.asan_input_source
+                    FROM MutantRecord m
+                    JOIN TargetProgram t ON m.program_id = t.id
+                    LEFT JOIN CornerCaseNode c ON m.node_id = c.id
+                    LEFT JOIN SMTConstraint s ON m.node_id = s.node_id
+                    ORDER BY m.id DESC
+                """
+                rows = conn.execute(query).fetchall()
+            except Exception:
+                # 구 DB(마이그레이션 전): 출처 컬럼 없이 조회하고 None으로 채운다.
+                query = f"""
+                    SELECT {_base_cols}
+                    FROM MutantRecord m
+                    JOIN TargetProgram t ON m.program_id = t.id
+                    LEFT JOIN CornerCaseNode c ON m.node_id = c.id
+                    LEFT JOIN SMTConstraint s ON m.node_id = s.node_id
+                    ORDER BY m.id DESC
+                """
+                rows = conn.execute(query).fetchall()
+            out = []
+            for row in rows:
+                d = dict(row)
+                d.setdefault("validation_input_source", None)
+                d.setdefault("asan_input_source", None)
+                # [US-HARNESS] 코드 컬럼은 바이트로 읽어 안전하게 디코드한다.
+                # 기존 행에 섞인 비-UTF8 바이트가 있어도 엔드포인트가 죽지 않는다.
+                for _k in ("mutated_code", "original_code"):
+                    _v = d.get(_k)
+                    if isinstance(_v, (bytes, bytearray, memoryview)):
+                        d[_k] = bytes(_v).decode("utf-8", errors="replace")
+                    elif _v is None:
+                        d[_k] = ""
+                out.append(d)
+            return out
 
     def get_program_constraints(self, program_id: int) -> List[Dict[str, Any]]:
         """특정 프로그램에 매핑된 모든 코너 케이스 노드의 SMT 제약 조건과 트리거 입력을 조회"""
